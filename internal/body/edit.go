@@ -75,6 +75,36 @@ func ApplyAmpEdit(d []byte, e AmpEdit) error {
 	return ErrBlockNotFound
 }
 
+// ApplyParams rewrites per-channel parameter words of the named block. Index p
+// addresses the p-th 16-bit word of the channel's parameter group, using the
+// same offset arithmetic as ApplyAmpEdit, so any block can be addressed without
+// a dedicated knob table. Values are display units 0..10.
+func ApplyParams(d []byte, blockName string, channel int, params map[int]float64) error {
+	if channel < 0 || channel > 3 {
+		return errors.New("channel must be 0..3")
+	}
+	for p := range params {
+		if p < 0 {
+			return errors.New("parameter index must be >= 0")
+		}
+	}
+	start := findChainStart(d)
+	if start < 0 {
+		return ErrBlockNotFound
+	}
+	for _, en := range chainEntries(d, start) {
+		if blockCols[en.cols] != blockName {
+			continue
+		}
+		base := en.pos + BlockHeaderWords*2 + channel*en.cols*2
+		for p, v := range params {
+			putU16(d, base+p*2, toRaw(v))
+		}
+		return nil
+	}
+	return ErrBlockNotFound
+}
+
 // SetSceneChannel points scene index (0..7) at channel letter A..D for the
 // named block. Scene words live at header -1 .. +6.
 func SetSceneChannel(d []byte, blockName string, scene int, channel int) error {
