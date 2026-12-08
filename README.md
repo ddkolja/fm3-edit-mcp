@@ -16,6 +16,12 @@ USB-CDC serial. Без FM3-Edit, без эмуляции GUI, без Node/Python
   `fm3_save_preset`. Перед STORE сверяется хеш edit buffer; если загрузка
   проигнорирована — `UPLOAD_INERT`, STORE не отправляется, слот не трогается.
   Проверено на живом FM3 (отказ) и на эмуляторе (полный цикл с readback).
+- Скорость и пресетные сценарии: пейсинг 512 Б / 2 мс / 8, адаптивные
+  таймауты (HeaderProbe 200 мс, AckTimeout 750 мс, Settle 100 мс), STORE через
+  polling вместо слепой паузы, отказ от неполного дампа
+  (`DEVICE_INCOMPLETE_DUMP`), пропуск загрузки, если буфер уже совпадает
+  (`load_mode=skipped_identical`), один ограниченный ретрай ACK
+  (`LoadResult.retries`). Загрузка пресета: 1676 мс → ~250 мс.
 
 ## Сборка
 
@@ -34,7 +40,17 @@ Go 1.27.4. Зависимости зафиксированы в `go.mod`:
 hermes -p ainik mcp add fm3 --command /Users/nikolai/Coding/fm3-edit-mcp/bin/fm3-edit-mcp
 ```
 
-Сервер уже добавлен; в новой сессии доступны 12 инструментов `fm3_*`.
+Сервер уже добавлен; в новой сессии доступны 16 инструментов `fm3_*`.
+Новые: `fm3_apply_recipe` (рецепт к слоту; по умолчанию только диф,
+`dry_run:false` — запись), `fm3_create_from_donor` (пресет из донора, dry-run по
+умолчанию, `apply:true` — запись), `fm3_backup_slots` / `fm3_restore_slots`
+(диапазон слотов, `internal/backup`).
+
+Их выдача содержит тайминги (например `readback_ms`). Разбивку загрузки по
+фазам (`probe_ms`, `ack_ms`, `pacing_ms`, `settle_ms`) печатает
+`fm3ctl write FILE SLOT --timings`, пейсинг перебирает `fm3ctl bench pacing`,
+а `bash scripts/bench.sh --dry-run` показывает полный набор команд замера;
+реальный прогон дописывает сырой лог в `docs/PERF.md`.
 
 ## CLI (для отладки без MCP)
 
@@ -48,7 +64,58 @@ hermes -p ainik mcp add fm3 --command /Users/nikolai/Coding/fm3-edit-mcp/bin/fm3
 ./bin/fm3ctl settype <eid> <type>          # тип ампа
 ./bin/fm3ctl setparam <eid> <param> <val>  # непрерывная ручка (display/10)
 ./bin/fm3ctl store <slot>
+./bin/fm3ctl patch FILE --recipe R.json --out OUT.syx   # офлайн, без устройства
+./bin/fm3ctl create --from 200 --recipe R.json --to 199  # dry-run по умолчанию
+./bin/fm3ctl create --from 200 --recipe R.json --to 199 --apply
+./bin/fm3ctl backup ./bak --slots 195-205 --resume
+./bin/fm3ctl restore ./bak --apply
+./bin/fm3ctl write FILE.syx 511 --timings   # запись файла в слот + фазы
+./bin/fm3ctl bench pacing                  # перебор пейсингов загрузки
+./bin/fm3ctl inspect FILE.syx              # метаданные дампа в JSON
 ```
+
+`create` собирает пресет из донора: берёт слот (или `--file F.syx`), применяет
+рецепт и с `--apply` пишет результат в целевой слот; без `--apply` печатает план
+и ничего не трогает.
+
+## Рецепт (JSON)
+
+Рецепт — плоский набор правок поверх донора. `patch` применяет его офлайн и
+пишет новый `.syx`, `create` — сразу в слот.
+
+```json
+{
+  "name": "Lead Test",
+  "amp": { "channel": 0, "type": "USA MK IIC+ Bright", "drive": 6 },
+  "params": [
+    { "block": "delay", "channel": 0, "index": 3, "value": 4.5 }
+  ],
+  "scenes": [
+    { "scene": 1, "channels": { "amp": "B" }, "bypass": { "drive": true } }
+  ]
+}
+```
+
+Поля необязательны; пустой рецепт (или только `name`) тоже валиден. Каналы —
+`0..3` (A–D), сцены — `0..7`, значения — в display-единицах `0..10`.
+`amp.type` меняет модель ампа (effect 58, `sub 0x09`), `amp.drive` — ручка
+drive активного канала. `params` адресуют параметр **по индексу** (`block`,
+`channel`, `index`) — это основной путь для не-амповых блоков; парсер строгий:
+неизвестное поле, хвостовые данные или значение вне диапазона — ошибка, а не
+тихий no-op.
+
+## Что теперь быстро
+
+Загрузка пресета в edit buffer занимает ~250 мс вместо 1676 мс: кадры идут
+порциями по 512 Б с паузой 2 мс, а ожидание ACK — событийное, с таймаутом
+750 мс, вместо фиксированного сна на каждый кадр. Кадр дампа — около 1,1 кБ, то
+есть три порции, так что паузы между порциями почти не срабатывают. STORE
+больше не ждёт 900 мс вслепую — состояние буфера опрашивается до фактической
+смены содержимого. Если буфер уже содержит тот же образ, загрузка пропускается
+целиком (`load_mode=skipped_identical`), поэтому повторная запись того же
+пресета почти бесплатна. Неполный дамп (меньше 8 чанков) отвергается кодом
+`DEVICE_INCOMPLETE_DUMP` до отправки на устройство, а потерянный ACK приводит
+к одному ограниченному ретраю (`LoadResult.retries`), а не к провалу операции.
 
 ## Важно: эксклюзивный порт
 
@@ -67,3 +134,11 @@ go test -fuzz=FuzzParse ./internal/sysex -fuzztime=20s
 фреймами, что живое устройство, принимает host→device дамп (`0x77/0x78/0x79`) и
 коммитит слот только по STORE — как и FM3. Тестовые фикстуры в
 `internal/mcpserver/testdata/` — реальные дампы с железа.
+
+## Замеры
+
+`bash scripts/bench.sh --dry-run` печатает ровно те команды, которые выполнит
+реальный прогон (пейсинг, три записи в слот 511, бэкап 195–205, восстановление
+слота и проверка, что он снова `<EMPTY>`). Реальный прогон без `--dry-run`
+дописывает собственный сырой лог новой датированной секцией в `docs/PERF.md` —
+там же лежат исходные замеры пейсинга и таймаутов.
