@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nikolai/fm3-edit-mcp/internal/patch"
 	"github.com/nikolai/fm3-edit-mcp/internal/sysex"
 )
 
@@ -210,4 +211,22 @@ func (s *Session) WaitEditBufferChange(before string, timeout time.Duration) (bo
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
+}
+
+// EditBufferRaw returns the decoded raw_patch of the working buffer, read as a
+// 0x03 dump addressed to 0x3FFF.
+func (s *Session) EditBufferRaw() ([]byte, error) {
+	d, err := s.RequestStoredDump(0x3FFF, 4*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	chunks := make([][]byte, 0, len(d.Chunks))
+	for _, c := range d.Chunks {
+		chunks = append(chunks, c.Payload)
+	}
+	dec, err := patch.DecodeRawPatch(chunks)
+	if err != nil {
+		return nil, err
+	}
+	return dec.RawPatch, nil
 }

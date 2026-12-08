@@ -41,10 +41,10 @@ func main() {
 			"protocol": cmap{
 				"framing":      "hardware_verified",
 				"checksum":     "hardware_verified",
-				"read_preset":  "experimental",
-				"edit_buffer":  "experimental",
-				"write":        "not tested",
-				"scene_chan":   "unsupported",
+				"read_preset":  "hardware_verified",
+				"edit_buffer":  "hardware_verified (verify via fn=0x03 3FFF, fn=0x43 is another structure)",
+				"write":        "hardware_verified (7F 7F retarget + per-frame ack + STORE + readback)",
+				"scene_chan":   "hardware_verified (active scene only)",
 				"cab_setparam": "unsupported",
 			}})
 	case "validate":
@@ -123,9 +123,13 @@ func main() {
 			fail(err)
 		}
 		if !changed {
-			res["error"] = "UPLOAD_INERT: буфер не изменился, STORE не отправлен"
-			out(res)
-			os.Exit(1)
+			cur, rawErr := s.EditBufferRaw()
+			if rawErr != nil || string(cur) != string(wantPatchOf(pf).RawPatch) {
+				res["error"] = "UPLOAD_INERT: буфер не изменился, STORE не отправлен"
+				out(res)
+				os.Exit(1)
+			}
+			res["note"] = "буфер уже содержал этот пресет"
 		}
 		res["buffer_changed"] = true
 		storePayload := []byte{0x26, 0, 0, 0, 0, 0, byte(slot & 0x7F), byte((slot >> 7) & 0x7F), 0, 0, 0, 0, 0, 0, 0}
@@ -163,6 +167,10 @@ func main() {
 		res["body_equal"] = string(wantPatch.Body) == string(gotPatch.Body)
 		res["raw_equal"] = string(wantPatch.RawPatch) == string(gotPatch.RawPatch)
 		out(res)
+	case "backup":
+		cmdBackup(os.Args[2:])
+	case "restore":
+		cmdRestore(os.Args[2:])
 	case "setamp":
 		// fm3ctl setamp SRC.syx --slot N --ch A --type 21 --drive 7 --bass 2 ... --out DST.syx
 		if len(os.Args) < 4 {
@@ -702,6 +710,10 @@ func usage() {
   setparam EID PARAM VALUE  непрерывная ручка (float32 display/10)
   settype EID TYPE          тип модели блока
   scene N / chan EID CH     сцена и канал блока
+  backup DIR [--slots A-B] [--resume]
+                            сохранить слоты в каталог + manifest.json
+  restore DIR [--slots A-B] [--apply]
+                            восстановить из бэкапа (по умолчанию dry-run)
   push FILE                 отправить дамп без STORE (диагностика)
   trysubs EID PARAM VALUE   перебор sub-action (диагностика)
   buildmop ...              сборка пресета (исследовательское)`)

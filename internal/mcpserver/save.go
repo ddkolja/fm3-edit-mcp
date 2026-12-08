@@ -313,12 +313,17 @@ func (a *App) SavePreset(token string) (SaveOut, error) {
 		return out, fmt.Errorf("cannot re-fingerprint the edit buffer: %w", err)
 	}
 	if !changed {
-		// The upload did not reach the buffer: STORE would overwrite the target
-		// slot with whatever preset the buffer already holds. Refuse.
-		out.Status = "upload_inert"
-		out.Note = "device ignored the edit-buffer load (buffer unchanged); STORE not sent"
-		a.record("fm3_save_preset", false, out.Note)
-		return out, ErrUploadInert
+		// The buffer did not move: either the unit ignored the load, or the
+		// buffer already holds exactly this preset (a plain copy to another
+		// slot). Only the second case may go on to STORE.
+		cur, rawErr := s.EditBufferRaw()
+		if rawErr != nil || string(cur) != string(src.RawPatch) {
+			out.Status = "upload_inert"
+			out.Note = "device ignored the edit-buffer load (buffer unchanged); STORE not sent"
+			a.record("fm3_save_preset", false, out.Note)
+			return out, ErrUploadInert
+		}
+		out.Note = "edit buffer already held this preset; load was a no-op"
 	}
 	time.Sleep(200 * time.Millisecond)
 
