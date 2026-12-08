@@ -261,3 +261,33 @@ func TestSaveRefusesChangedSource(t *testing.T) {
 		t.Fatalf("a voided plan still sent %d STORE frames", link.StoreCalls())
 	}
 }
+
+// TestSaveRefusesInertUpload reproduces FM3 fw 13.00: the upload is accepted but
+// the edit buffer keeps its content, so STORE would save a *different* preset
+// into the target slot. The save must abort before STORE.
+func TestSaveRefusesInertUpload(t *testing.T) {
+	seedBytes, _ := os.ReadFile(seededPreset)
+	link := emulator.NewLink()
+	link.SeedSlot(targetSlot, seedBytes)
+	link.SetIgnoreUpload(true)
+	app := newTestApp(t, link)
+
+	plan, err := app.PrepareSave(PrepareSaveIn{TargetSlot: targetSlot, Source: srcPreset, Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := app.SavePreset(plan.Token)
+	if !errors.Is(err, ErrUploadInert) {
+		t.Fatalf("want UPLOAD_INERT, got %v (out=%+v)", err, out)
+	}
+	if out.Status != "upload_inert" {
+		t.Fatalf("status should name the inert upload, got %q", out.Status)
+	}
+	if link.StoreCalls() != 0 {
+		t.Fatalf("inert upload still sent %d STORE frames", link.StoreCalls())
+	}
+	got, _ := link.Slot(targetSlot)
+	if !bytes.Equal(got, seedBytes) {
+		t.Fatal("target slot changed although the save was refused")
+	}
+}

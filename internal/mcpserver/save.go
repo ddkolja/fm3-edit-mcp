@@ -65,6 +65,12 @@ type SaveOut struct {
 	Note         string      `json:"note,omitempty"`
 }
 
+// ErrUploadInert means the device accepted the dump bytes but did not load them
+// into the edit buffer, so a following STORE would persist whatever the buffer
+// already held (a different preset). Measured on FM3 fw 13.00: the edit-buffer
+// hash is identical before and after a 0x77/0x78/0x79 upload.
+var ErrUploadInert = errors.New("UPLOAD_INERT: the device ignored the preset upload; STORE was not sent and nothing was written")
+
 // AttachSession wires a session over an already-open link. Tests use this with
 // the in-memory emulator; production code goes through Connect().
 func (a *App) AttachSession(link transport.Link) {
@@ -72,6 +78,21 @@ func (a *App) AttachSession(link transport.Link) {
 	defer a.mu.Unlock()
 	a.session = device.NewSession(link, a.Log)
 	a.link = nil
+}
+
+// editBufferHash fingerprints the device's working buffer. This is the only
+// honest way to tell whether an upload actually reached the device: the reply
+// stream acknowledges nothing, and a STORE saves the buffer regardless.
+func editBufferHash(s *device.Session) (string, error) {
+	eb, err := s.RequestEditBuffer(150*time.Millisecond, 3*time.Second)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	for _, b := range eb.Bodies {
+		h.Write(b.Payload)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // ── shared helpers ─────────────────────────────────────────────────────────
@@ -267,13 +288,30 @@ func (a *App) SavePreset(token string) (SaveOut, error) {
 	if err != nil {
 		return out, err
 	}
+	bufBefore, err := editBufferHash(s)
+	if err != nil {
+		return out, fmt.Errorf("cannot fingerprint the edit buffer: %w", err)
+	}
 	n, err := s.WritePresetDump(device.SplitFrames(dump), 3*time.Millisecond)
 	out.WrittenBytes = n
 	if err != nil {
 		a.record("fm3_save_preset", false, err.Error())
 		return out, err
 	}
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(700 * time.Millisecond)
+	bufAfter, err := editBufferHash(s)
+	if err != nil {
+		return out, fmt.Errorf("cannot re-fingerprint the edit buffer: %w", err)
+	}
+	if bufBefore == bufAfter {
+		// The upload did not reach the buffer: STORE would overwrite the target
+		// slot with whatever preset the buffer already holds. Refuse.
+		out.Status = "upload_inert"
+		out.Note = "device ignored 0x77/0x78/0x79 (edit buffer unchanged); STORE not sent"
+		a.record("fm3_save_preset", false, out.Note)
+		return out, ErrUploadInert
+	}
+	time.Sleep(200 * time.Millisecond)
 
 	storePayload := []byte{0x26, 0, 0, 0, 0, 0, byte(plan.TargetSlot & 0x7F), byte((plan.TargetSlot >> 7) & 0x7F), 0, 0, 0, 0, 0, 0, 0}
 	if err := s.Send(0x01, storePayload); err != nil {

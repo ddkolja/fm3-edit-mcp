@@ -31,6 +31,11 @@ type Link struct {
 	storeCalls int
 	// lastStoreSlot is the slot of the most recent STORE, exposed for assertions.
 	lastStoreSlot int
+	// bufferChunks is the edit buffer as chunk payloads, replaced by an upload.
+	bufferChunks [][]byte
+	// ignoreUpload mimics FM3 fw 13.00: the dump is accepted but the buffer keeps
+	// its previous content, so STORE would persist a different preset.
+	ignoreUpload bool
 }
 
 // NewLink creates a link that answers requests using the default 8-chunk shape.
@@ -131,6 +136,14 @@ func (l *Link) SetMute(m bool) {
 	l.mute = m
 }
 
+// SetIgnoreUpload makes the emulator behave like FM3 fw 13.00: the host dump is
+// accepted (bytes counted) but the edit buffer keeps its previous content.
+func (l *Link) SetIgnoreUpload(ignore bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ignoreUpload = ignore
+}
+
 func (l *Link) answer(raw []byte) {
 	l.mu.Lock()
 	mute := l.mute
@@ -161,10 +174,18 @@ func (l *Link) answer(raw []byte) {
 		reply = append(reply, sysex.Build(sysex.ModelFM3, 0x79, []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00})...)
 		l.Push(reply)
 	case 0x43: // edit buffer request
+		l.mu.Lock()
+		chunks := append([][]byte(nil), l.bufferChunks...)
+		l.mu.Unlock()
 		reply := sysex.Build(sysex.ModelFM3, 0x51, []byte{0x00, 0x40, 0x00})
-		for i := 0; i < 3; i++ {
-			body := make([]byte, 64)
-			reply = append(reply, sysex.Build(sysex.ModelFM3, 0x52, body)...)
+		if len(chunks) > 0 {
+			for _, c := range chunks {
+				reply = append(reply, sysex.Build(sysex.ModelFM3, 0x52, c)...)
+			}
+		} else {
+			for i := 0; i < 3; i++ {
+				reply = append(reply, sysex.Build(sysex.ModelFM3, 0x52, make([]byte, 64))...)
+			}
 		}
 		l.Push(reply)
 	case 0x77: // start of a host->device dump
@@ -178,12 +199,27 @@ func (l *Link) answer(raw []byte) {
 			l.pending = append(l.pending, raw...)
 		}
 		l.mu.Unlock()
-	case 0x79: // dump footer
+	case 0x79: // dump footer: a complete upload replaces the edit buffer
 		l.mu.Lock()
 		if l.writing {
 			l.pending = append(l.pending, raw...)
 		}
 		l.writing = false
+		ignore := l.ignoreUpload
+		pending := append([]byte(nil), l.pending...)
+		if !ignore && len(pending) > 0 {
+			if frames, _ := sysex.SplitStream(pending); len(frames) > 0 {
+				chunks := make([][]byte, 0, len(frames))
+				for _, fr := range frames {
+					if p, perr := sysex.Parse(fr); perr == nil && p.Fn == 0x78 {
+						chunks = append(chunks, append([]byte(nil), p.Payload...))
+					}
+				}
+				if len(chunks) > 0 {
+					l.bufferChunks = chunks
+				}
+			}
+		}
 		l.mu.Unlock()
 	case 0x01: // function command; only STORE (sub=0x26) commits a dump
 		if len(f.Payload) < 8 || f.Payload[0] != 0x26 {
