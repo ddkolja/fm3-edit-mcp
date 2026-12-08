@@ -4,11 +4,14 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -113,106 +116,13 @@ func main() {
 		}
 		wantRaw := wantPatchOf(pf).RawPatch
 		res := cmap{"slot": slot}
-		// Если в буфере уже лежит ровно этот пресет ("скопировать текущий звук в
-		// другой слот"), загрузка — чистый убыток: ~1.2 s кадров, после которых
-		// STORE всё равно сохраняет буфер. Дамп не отправляем вовсе. Нечитаемый
-		// буфер (пустой прибор, мусорный ответ) не пропускает загрузку.
-		bufRaw, bufErr := s.EditBufferRaw()
-		if bufErr == nil && string(bufRaw) == string(wantRaw) {
-			res["load_mode"] = "skipped_identical"
-			res["load_acked"] = false
-			res["note"] = "буфер уже содержал этот пресет; загрузка пропущена"
-		} else {
-			bufBefore, err := s.EditBufferHash()
-			if err != nil {
-				fail(err)
-			}
-			loadRes, err := s.LoadEditBuffer(device.SplitFrames(dump), device.LoadOptions{})
-			res["load_mode"] = loadRes.Mode
-			res["load_acked"] = loadRes.Acked
-			if timings {
-				res["load_probe_ms"] = loadRes.ProbeMs
-				res["load_ack_ms"] = loadRes.AckMs
-				res["load_pacing_ms"] = loadRes.PacingMs
-				res["load_settle_ms"] = loadRes.SettleMs
-			}
-			if err != nil {
-				res["error"] = err.Error()
-				out(res)
-				os.Exit(1)
-			}
-			changed, err := s.WaitEditBufferChange(bufBefore, 2*time.Second)
-			if err != nil {
-				fail(err)
-			}
-			if !changed {
-				cur, rawErr := s.EditBufferRaw()
-				if rawErr != nil || string(cur) != string(wantRaw) {
-					res["error"] = "UPLOAD_INERT: буфер не изменился, STORE не отправлен"
-					out(res)
-					os.Exit(1)
-				}
-				res["note"] = "буфер уже содержал этот пресет"
-			}
-		}
-		res["buffer_changed"] = true
-		storePayload := []byte{0x26, 0, 0, 0, 0, 0, byte(slot & 0x7F), byte((slot >> 7) & 0x7F), 0, 0, 0, 0, 0, 0, 0}
-		storeStart := time.Now()
-		if err := s.Send(0x01, storePayload); err != nil {
-			fail(err)
-		}
-		res["store_sent"] = true
-		// Poll the slot instead of sleeping blindly after STORE. Measured on this
-		// unit: after a STORE the FM3 ignores sysex for ~1.4-2.3 s while it writes
-		// flash, so the poll window must cover that; a 1.5 s cap timed out.
-		const storePollTimeout = 3 * time.Second
-		stored, err := backuppkg.WaitStoredMatch(s, slot, wantPatchOf(pf).RawPatch, storePollTimeout)
-		if timings {
-			res["store_ms"] = time.Since(storeStart).Milliseconds()
-		}
-		if err != nil {
-			res["error"] = fmt.Sprintf("STORE_NOT_COMMITTED: poll error after %s: %v", storePollTimeout, err)
-			out(res)
-			os.Exit(1)
-		}
-		if !stored {
-			res["error"] = fmt.Sprintf("STORE_NOT_COMMITTED: слот не совпал с пресетом за %s", storePollTimeout)
-			out(res)
-			os.Exit(1)
-		}
-
-		readbackStart := time.Now()
-		d, err := s.RequestStoredDump(slot, 3*time.Second)
-		if err != nil || d == nil || d.Footer.Payload == nil {
-			res["read_back"] = false
-			res["error"] = fmt.Sprint(err)
-			out(res)
-			os.Exit(1)
-		}
-		got := make([][]byte, 0, len(d.Chunks))
-		for _, c := range d.Chunks {
-			got = append(got, c.Payload)
-		}
-		want := make([][]byte, 0, len(pf.Chunks))
-		for _, c := range pf.Chunks {
-			want = append(want, c.Payload)
-		}
-		wantPatch, err1 := patchpkg.DecodeRawPatch(want)
-		gotPatch, err2 := patchpkg.DecodeRawPatch(got)
-		res["read_back"] = true
-		if err1 != nil || err2 != nil {
-			res["decode_error"] = fmt.Sprint(err1, err2)
-			out(res)
-			os.Exit(1)
-		}
-		res["name"] = func() string { n, _ := patchpkg.PresetName(d.Chunks[0].Payload); return n }()
-		if timings {
-			res["readback_ms"] = time.Since(readbackStart).Milliseconds()
-		}
-		res["crc_valid"] = gotPatch.CRCValid
-		res["body_equal"] = string(wantPatch.Body) == string(gotPatch.Body)
-		res["raw_equal"] = string(wantPatch.RawPatch) == string(gotPatch.RawPatch)
+		writeSlot(s, slot, dump, wantRaw, chunkPayloads(pf), timings, false, res)
 		out(res)
+	case "create":
+		// fm3ctl create --from SLOT | --file F --recipe R.json --to SLOT [--apply]
+		// Донор читается один раз (устройство или файл), рецепт применяется
+		// офлайн; по умолчанию печатается диф и ничего не пишется.
+		cmdCreate(os.Args[2:], log)
 	case "bench":
 		cmdBench(os.Args[2:])
 	case "backup":
@@ -792,6 +702,508 @@ func main() {
 	}
 }
 
+// writeSlot is the single verified write path shared by `write` and `create`:
+// load the dump into the edit buffer (7F 7F), STORE the slot, then read the slot
+// back and compare raw bytes. It fills res and exits non-zero on failure.
+// Success is readback only — res["raw_equal"] is the verdict, never bytes sent.
+//
+// canonical=true is for images this program encoded itself: the FM3 re-encodes
+// every loaded image with its own Huffman coder, so the offline bytes can never
+// come back from a slot. The expected bytes then come from the device's own
+// edit buffer after the load, and the offline image is compared by body
+// (body_equal) instead of by container bytes.
+func writeSlot(s *device.Session, slot int, dump, wantRaw []byte, wantChunks [][]byte, timings, canonical bool, res cmap) {
+	// Если в буфере уже лежит ровно этот пресет ("скопировать текущий звук в
+	// другой слот"), загрузка — чистый убыток: ~1.2 s кадров, после которых
+	// STORE всё равно сохраняет буфер. Дамп не отправляем вовсе. Нечитаемый
+	// буфер (пустой прибор, мусорный ответ) не пропускает загрузку.
+	bufRaw, bufErr := s.EditBufferRaw()
+	bufChanged := false
+	if bufErr == nil && string(bufRaw) == string(wantRaw) {
+		res["load_mode"] = "skipped_identical"
+		res["load_acked"] = false
+		res["note"] = "буфер уже содержал этот пресет; загрузка пропущена"
+	} else {
+		bufBefore, err := s.EditBufferHash()
+		if err != nil {
+			fail(err)
+		}
+		loadRes, err := s.LoadEditBuffer(device.SplitFrames(dump), device.LoadOptions{})
+		res["load_mode"] = loadRes.Mode
+		res["load_acked"] = loadRes.Acked
+		if timings {
+			res["load_probe_ms"] = loadRes.ProbeMs
+			res["load_ack_ms"] = loadRes.AckMs
+			res["load_pacing_ms"] = loadRes.PacingMs
+			res["load_settle_ms"] = loadRes.SettleMs
+		}
+		if err != nil {
+			res["error"] = err.Error()
+			out(res)
+			os.Exit(1)
+		}
+		changed, err := s.WaitEditBufferChange(bufBefore, 2*time.Second)
+		if err != nil {
+			fail(err)
+		}
+		bufChanged = changed
+		if !changed && !canonical {
+			cur, rawErr := s.EditBufferRaw()
+			if rawErr != nil || string(cur) != string(wantRaw) {
+				res["error"] = "UPLOAD_INERT: буфер не изменился, STORE не отправлен"
+				out(res)
+				os.Exit(1)
+			}
+			res["note"] = "буфер уже содержал этот пресет"
+		}
+	}
+	res["buffer_changed"] = true
+	if canonical {
+		// The buffer now holds the loaded image in the device's own encoding;
+		// those are the only bytes STORE can hand back.
+		cur, err := s.EditBufferRaw()
+		if err != nil {
+			fail(fmt.Errorf("read edit buffer after load: %w", err))
+		}
+		wantRaw = cur
+		res["verify_source"] = "edit_buffer"
+		if !bufChanged {
+			// The unit re-encodes on load, so an acked load of an image the
+			// buffer already held is a byte-level no-op here. STORE still
+			// writes the buffer; the readback name check below catches a load
+			// that was silently dropped.
+			res["note"] = "буфер уже содержал это изображение (в кодировке прибора); загрузка не изменила байты"
+			res["buffer_changed"] = false
+		}
+	}
+	storePayload := []byte{0x26, 0, 0, 0, 0, 0, byte(slot & 0x7F), byte((slot >> 7) & 0x7F), 0, 0, 0, 0, 0, 0, 0}
+	storeStart := time.Now()
+	if err := s.Send(0x01, storePayload); err != nil {
+		fail(err)
+	}
+	res["store_sent"] = true
+	// Poll the slot instead of sleeping blindly after STORE. Measured on this
+	// unit: after a STORE the FM3 ignores sysex for ~1.4-2.3 s while it writes
+	// flash, so the poll window must cover that; a 1.5 s cap timed out.
+	const storePollTimeout = 3 * time.Second
+	stored, err := backuppkg.WaitStoredMatch(s, slot, wantRaw, storePollTimeout)
+	if timings {
+		res["store_ms"] = time.Since(storeStart).Milliseconds()
+	}
+	if err != nil {
+		res["error"] = fmt.Sprintf("STORE_NOT_COMMITTED: poll error after %s: %v", storePollTimeout, err)
+		out(res)
+		os.Exit(1)
+	}
+	if !stored {
+		res["error"] = fmt.Sprintf("STORE_NOT_COMMITTED: слот не совпал с пресетом за %s", storePollTimeout)
+		out(res)
+		os.Exit(1)
+	}
+
+	readbackStart := time.Now()
+	d, err := s.RequestStoredDump(slot, 3*time.Second)
+	if err != nil || d == nil || d.Footer.Payload == nil {
+		res["read_back"] = false
+		res["error"] = fmt.Sprint(err)
+		out(res)
+		os.Exit(1)
+	}
+	got := make([][]byte, 0, len(d.Chunks))
+	for _, c := range d.Chunks {
+		got = append(got, c.Payload)
+	}
+	wantPatch, err1 := patchpkg.DecodeRawPatch(wantChunks)
+	gotPatch, err2 := patchpkg.DecodeRawPatch(got)
+	res["read_back"] = true
+	if err1 != nil || err2 != nil {
+		res["decode_error"] = fmt.Sprint(err1, err2)
+		out(res)
+		os.Exit(1)
+	}
+	res["name"] = func() string { n, _ := patchpkg.PresetName(d.Chunks[0].Payload); return n }()
+	if timings {
+		res["readback_ms"] = time.Since(readbackStart).Milliseconds()
+	}
+	res["crc_valid"] = gotPatch.CRCValid
+	res["body_equal"] = string(wantPatch.Body) == string(gotPatch.Body)
+	if canonical {
+		// Compare the stored bytes with the expected image the device itself
+		// produced; the offline container is checked by body_equal above.
+		res["raw_equal"] = string(wantRaw) == string(gotPatch.RawPatch)
+	} else {
+		res["raw_equal"] = string(wantPatch.RawPatch) == string(gotPatch.RawPatch)
+	}
+}
+
+// ---- create: donor + recipe → target slot -----------------------------------
+
+// createOpts is one parsed `create` request; from is -1 when --file is the donor.
+type createOpts struct {
+	from   int
+	file   string
+	recipe string
+	to     int
+	apply  bool
+}
+
+// parseCreateArgs parses `create --from SLOT | --file F --recipe R.json --to SLOT [--apply]`.
+// Syntax problems are returned as errors; range checks live in cmdCreate.
+func parseCreateArgs(args []string) (createOpts, error) {
+	o := createOpts{from: -1, to: -1}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		value := func() (string, error) {
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("%s needs a value", a)
+			}
+			i++
+			return args[i], nil
+		}
+		switch a {
+		case "--apply":
+			o.apply = true
+		case "--from", "--to":
+			v, err := value()
+			if err != nil {
+				return o, err
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return o, fmt.Errorf("%s %q: not a slot number", a, v)
+			}
+			if a == "--from" {
+				o.from = n
+			} else {
+				o.to = n
+			}
+		case "--file", "--recipe":
+			v, err := value()
+			if err != nil {
+				return o, err
+			}
+			if a == "--file" {
+				o.file = v
+			} else {
+				o.recipe = v
+			}
+		default:
+			return o, fmt.Errorf("unknown argument %q", a)
+		}
+	}
+	switch {
+	case o.recipe == "":
+		return o, errors.New("--recipe is required")
+	case o.to < 0:
+		return o, errors.New("--to is required")
+	case o.from < 0 && o.file == "":
+		return o, errors.New("one of --from SLOT or --file F is required")
+	case o.from >= 0 && o.file != "":
+		return o, errors.New("--from and --file are mutually exclusive")
+	}
+	return o, nil
+}
+
+// cmdCreate reads the donor once, applies the recipe offline and previews the
+// diff. With --apply it backs the target slot up first, then writes through the
+// same guarded path as `write` and reports the readback verdict.
+func cmdCreate(args []string, log *slog.Logger) {
+	o, err := parseCreateArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		fmt.Fprintln(os.Stderr, "usage: fm3ctl create --from SLOT | --file F --recipe R.json --to SLOT [--apply]")
+		os.Exit(2)
+	}
+	if o.to < 0 || o.to > 511 {
+		fail(fmt.Errorf("--to %d out of range 0..511", o.to))
+	}
+	if o.from >= 0 {
+		if o.from > 511 {
+			fail(fmt.Errorf("--from %d out of range 0..511", o.from))
+		}
+		if o.from == o.to {
+			fail(fmt.Errorf("--from and --to are both %d: create needs two different slots", o.to))
+		}
+	}
+	rf, err := os.Open(o.recipe)
+	if err != nil {
+		fail(err)
+	}
+	rec, err := recipe.Parse(rf)
+	rf.Close()
+	if err != nil {
+		fail(fmt.Errorf("recipe %s: %w", o.recipe, err))
+	}
+
+	// --file alone needs no port: the preview stays fully offline.
+	var s *device.Session
+	if o.from >= 0 || o.apply {
+		s = connect(log)
+		defer s.Close()
+	}
+
+	var donor *patchpkg.Decoded
+	var nameBefore string
+	var donorLabel any = o.file
+	if o.file != "" {
+		pf, err := preset.Parse(o.file)
+		if err != nil {
+			fail(err)
+		}
+		donor, err = patchpkg.DecodeRawPatch(chunkPayloads(pf))
+		if err != nil {
+			fail(fmt.Errorf("donor %s: %w", o.file, err))
+		}
+		nameBefore, _ = patchpkg.PresetName(pf.Chunks[0].Payload)
+	} else {
+		d, derr := readSlotDump(s, o.from)
+		if derr != nil {
+			fail(fmt.Errorf("cannot read donor slot %d: %v", o.from, derr))
+		}
+		donor, err = patchpkg.DecodeRawPatch(dumpChunkPayloads(d))
+		if err != nil {
+			fail(fmt.Errorf("decode donor slot %d: %w", o.from, err))
+		}
+		nameBefore, _ = patchpkg.PresetName(d.Chunks[0].Payload)
+		donorLabel = o.from
+	}
+	if donor.Empty {
+		fail(errors.New("EMPTY_PATCH: donor carries no preset body"))
+	}
+
+	afterRaw, err := recipe.Apply(donor.RawPatch, rec)
+	if err != nil {
+		fail(fmt.Errorf("apply recipe: %w", err))
+	}
+	// Frame the applied image for the target slot: this also proves it is still
+	// a legal 8-chunk preset before anything reaches the device.
+	dump, err := patchpkg.BuildDump(afterRaw, o.to)
+	if err != nil {
+		fail(err)
+	}
+	applied, err := preset.ParseBytes("applied", dump)
+	if err != nil {
+		fail(fmt.Errorf("applied preset does not frame: %w", err))
+	}
+	afterDec, err := patchpkg.DecodeRawPatch(chunkPayloads(applied))
+	if err != nil {
+		fail(err)
+	}
+	nameAfter, _ := patchpkg.PresetName(applied.Chunks[0].Payload)
+
+	res := cmap{
+		"donor":          donorLabel,
+		"target":         o.to,
+		"name_before":    nameBefore,
+		"name_after":     nameAfter,
+		"changed_fields": diffRecipeFields(donor.Body, afterDec.Body, rec, nameBefore, nameAfter),
+		"applied":        false,
+	}
+	if !o.apply {
+		out(res)
+		return
+	}
+
+	// A create overwrites the target: back it up first, never after.
+	backupPath, err := backupSlotBeforeCreate(s, o.to)
+	if err != nil {
+		fail(fmt.Errorf("backup target slot %d: %w", o.to, err))
+	}
+	res["backup"] = backupPath
+	res["applied"] = true
+	// The load path is 7F 7F-addressed, exactly like `write`: a dump that still
+	// carries the slot address is acknowledged but never lands in the buffer.
+	loadDump, err := patchpkg.RetargetDumpToEditBuffer(dump)
+	if err != nil {
+		fail(err)
+	}
+	writeSlot(s, o.to, loadDump, afterRaw, chunkPayloads(applied), false, true, res)
+	ok, _ := res["raw_equal"].(bool)
+	// A load the unit dropped would leave the old name in the slot, and the
+	// canonical comparison alone cannot see that: check the name it reports.
+	readName, _ := res["name"].(string)
+	nameOK := readName == nameAfter
+	res["name_matches"] = nameOK
+	if ok && !nameOK {
+		ok = false
+		res["error"] = fmt.Sprintf("VERIFY_FAILED: slot %d reports %q, want %q", o.to, readName, nameAfter)
+	}
+	if ok {
+		res["status"] = "verified_by_readback"
+	} else {
+		res["status"] = "verify_failed"
+	}
+	out(res)
+	if !ok {
+		os.Exit(1)
+	}
+}
+
+// backupSlotBeforeCreate writes the target slot to
+// ~/fm3-mcp-backups/pre-create-<ts>/slotNNN.syx before a create overwrites it.
+// A slot that cannot be read aborts the create — no backup, no write.
+func backupSlotBeforeCreate(s *device.Session, slot int) (string, error) {
+	d, err := readSlotDump(s, slot)
+	if err != nil {
+		return "", err
+	}
+	var buf []byte
+	buf = append(buf, sysex.Build(d.Head.Model, d.Head.Fn, d.Head.Payload)...)
+	for _, c := range d.Chunks {
+		buf = append(buf, sysex.Build(c.Model, c.Fn, c.Payload)...)
+	}
+	buf = append(buf, sysex.Build(d.Footer.Model, d.Footer.Fn, d.Footer.Payload)...)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(home, "fm3-mcp-backups", "pre-create-"+time.Now().Format("20060102-150405"))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, fmt.Sprintf("slot%03d.syx", slot))
+	if err := os.WriteFile(path, buf, 0o644); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// dumpChunkPayloads flattens a device dump into chunk payloads.
+func dumpChunkPayloads(d *device.PresetDump) [][]byte {
+	chs := make([][]byte, 0, len(d.Chunks))
+	for _, c := range d.Chunks {
+		chs = append(chs, c.Payload)
+	}
+	return chs
+}
+
+// readSlotDump reads one slot until a complete 8-chunk dump arrives. The unit
+// drops frames for the first request after the port opens (measured here: an
+// incomplete 0x77/0x78/0x79 chain), so a fresh session needs a retry; the
+// attempt count is bounded and the last error is returned unchanged.
+func readSlotDump(s *device.Session, slot int) (*device.PresetDump, error) {
+	const attempts = 3
+	var err error
+	for i := 0; i < attempts; i++ {
+		var d *device.PresetDump
+		d, err = s.RequestStoredDump(slot, 3*time.Second)
+		if err == nil && d != nil && d.Footer.Payload != nil {
+			return d, nil
+		}
+		if d == nil || d.Footer.Payload == nil {
+			if err == nil {
+				err = device.ErrIncompleteDump
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	return nil, err
+}
+
+// diffRecipeFields lists the recipe fields whose donor and applied values
+// differ, in the vocabulary fm3_create_from_donor reports.
+func diffRecipeFields(before, after []byte, rec recipe.Recipe, nameBefore, nameAfter string) []string {
+	changed := []string{}
+	add := func(field, b, a string) {
+		if b != a {
+			changed = append(changed, field)
+		}
+	}
+	add("name", nameBefore, nameAfter)
+	bBody, aBody := bodypkg.Decode(before), bodypkg.Decode(after)
+	if rec.Amp != nil {
+		ch := rec.Amp.Channel
+		b, _ := ampChannelOf(bBody, ch)
+		a, _ := ampChannelOf(aBody, ch)
+		pre := fmt.Sprintf("amp.channel%d.", ch)
+		add(pre+"type", b.Type, a.Type)
+		add(pre+"drive", knobText(b.Drive), knobText(a.Drive))
+		add(pre+"bass", knobText(b.Bass), knobText(a.Bass))
+		add(pre+"mid", knobText(b.Mid), knobText(a.Mid))
+		add(pre+"treble", knobText(b.Treble), knobText(a.Treble))
+		add(pre+"presence", knobText(b.Presence), knobText(a.Presence))
+		add(pre+"master", knobText(b.Master), knobText(a.Master))
+	}
+	for _, p := range rec.Params {
+		bv, okB := paramWord(before, bBody, p.Block, p.Channel, p.Index)
+		av, okA := paramWord(after, aBody, p.Block, p.Channel, p.Index)
+		if !okB || !okA {
+			continue
+		}
+		add(fmt.Sprintf("params[%s:%d]", p.Block, p.Index), knobText(bv), knobText(av))
+	}
+	for _, sc := range rec.Scenes {
+		for block := range sc.Channels {
+			add(fmt.Sprintf("scene[%d].channel[%s]", sc.Scene, block),
+				sceneChannelOf(bBody, block, sc.Scene), sceneChannelOf(aBody, block, sc.Scene))
+		}
+		for block := range sc.Bypass {
+			add(fmt.Sprintf("scene[%d].bypass[%s]", sc.Scene, block),
+				sceneBypassOf(bBody, block, sc.Scene), sceneBypassOf(aBody, block, sc.Scene))
+		}
+	}
+	sort.Strings(changed)
+	return changed
+}
+
+func findBlockOf(b bodypkg.Body, name string) (bodypkg.Block, bool) {
+	for _, blk := range b.Blocks {
+		if blk.Block == name {
+			return blk, true
+		}
+	}
+	return bodypkg.Block{}, false
+}
+
+func ampChannelOf(b bodypkg.Body, ch int) (bodypkg.ChannelData, bool) {
+	if ch < 0 || ch > 3 {
+		return bodypkg.ChannelData{}, false
+	}
+	blk, ok := findBlockOf(b, "Amp")
+	if !ok {
+		return bodypkg.ChannelData{}, false
+	}
+	c, ok := blk.Channels[string("ABCD"[ch])]
+	return c, ok
+}
+
+// paramWord reads one parameter word of a block channel straight from the
+// decompressed body, using the same offset arithmetic as body.ApplyParams.
+func paramWord(bodyBytes []byte, b bodypkg.Body, name string, ch, index int) (float64, bool) {
+	blk, ok := findBlockOf(b, name)
+	if !ok || ch < 0 || ch > 3 || index < 0 {
+		return 0, false
+	}
+	off := blk.ParamsOffset + ch*blk.Cols*2 + index*2
+	if off < 0 || off+1 >= len(bodyBytes) {
+		return 0, false
+	}
+	v := int(bodyBytes[off]) | int(bodyBytes[off+1])<<8
+	return float64(v) / 65535.0 * 10.0, true
+}
+
+func sceneChannelOf(b bodypkg.Body, name string, scene int) string {
+	blk, ok := findBlockOf(b, name)
+	if !ok || scene < 0 || scene >= len(blk.SceneChannels) {
+		return ""
+	}
+	return blk.SceneChannels[scene]
+}
+
+func sceneBypassOf(b bodypkg.Body, name string, scene int) string {
+	blk, ok := findBlockOf(b, name)
+	if !ok || scene < 0 || scene >= len(blk.SceneBypass) {
+		return ""
+	}
+	if blk.SceneBypass[scene] {
+		return "true"
+	}
+	return "false"
+}
+
+// knobText renders a 0..10 display value at the resolution the device shows.
+func knobText(v float64) string { return fmt.Sprintf("%.2f", v) }
+
 func connect(log *slog.Logger) *device.Session {
 	link, err := transport.Open("")
 	if err != nil {
@@ -874,6 +1286,9 @@ func usage() {
   setamp SRC --slot N ...   правка ампа: --type --drive --bass --mid --treble --master --presence
   patch FILE --recipe R.json --out OUT.syx
                             офлайн: применить рецепт и записать новый .syx (без устройства)
+  create --from SLOT | --file F --recipe R.json --to SLOT [--apply]
+                            создать пресет из донора: диф по умолчанию, с --apply
+                            бэкап целевого слота + запись через write-путь
   setparam EID PARAM VALUE  непрерывная ручка (float32 display/10)
   settype EID TYPE          тип модели блока
   scene N / chan EID CH     сцена и канал блока
