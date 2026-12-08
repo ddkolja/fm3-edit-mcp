@@ -91,11 +91,14 @@ func (o LoadOptions) withDefaults() LoadOptions {
 // are the measured cost of each phase, so a slow load can be attributed to the
 // header probe, the per-frame ack waits, the chunk pacing or the settle sleep.
 type LoadResult struct {
-	Frames  int           `json:"frames"`
-	Mode    string        `json:"mode"`
-	Acked   bool          `json:"acked"`
-	Paced   bool          `json:"paced"`
-	Refusal string        `json:"refusal,omitempty"`
+	Frames  int    `json:"frames"`
+	Mode    string `json:"mode"`
+	Acked   bool   `json:"acked"`
+	Paced   bool   `json:"paced"`
+	Refusal string `json:"refusal,omitempty"`
+	// Retries counts the frame resends issued after a missed ack. It is 0 or
+	// 1: the transfer retries a single frame once, never the header.
+	Retries int           `json:"retries"`
 	Elapsed time.Duration `json:"-"`
 	// ProbeMs is the header ack round-trip (waitAck for fn 0x77).
 	ProbeMs int64 `json:"probe_ms"`
@@ -113,8 +116,11 @@ var ErrFrameRefused = errors.New("DEVICE_FRAME_REFUSED")
 // LoadEditBuffer sends a 0x77/0x78/0x79 dump addressed to the edit buffer
 // (`7F 7F`). The unit acknowledges every frame with `64 [fn] 00`; the FM3 is not
 // known to ack, so the header is probed first and the rest is sent un-acked,
-// 150 ms apart. Returns an error only for a send failure or an explicit refusal:
-// whether the buffer really changed must be judged by the caller from a read-back.
+// 150 ms apart. A frame whose ack is lost inside the AckTimeout is resent once
+// (Retries == 1) and only then does the rest of the transfer fall back to
+// un-acked pacing; the header is never resent. Returns an error only for a send
+// failure or an explicit refusal: whether the buffer really changed must be
+// judged by the caller from a read-back.
 func (s *Session) LoadEditBuffer(frames [][]byte, opts LoadOptions) (LoadResult, error) {
 	opts = opts.withDefaults()
 	started := time.Now()
@@ -191,6 +197,9 @@ func (s *Session) LoadEditBuffer(frames [][]byte, opts LoadOptions) (LoadResult,
 		res.Mode = LoadModeUnacked
 	}
 	var ackWait time.Duration
+	// A missed ack gets exactly one resend of that frame, re-paced by send,
+	// before the transfer gives up on acks; the header is never resent.
+	retried := false
 	for i := 1; i < len(frames); i++ {
 		fn := frames[i][5]
 		if err := send(frames[i]); err != nil {
@@ -209,6 +218,26 @@ func (s *Session) LoadEditBuffer(frames [][]byte, opts LoadOptions) (LoadResult,
 				res.AckMs = ackWait.Milliseconds()
 				res.Elapsed = time.Since(started)
 				return res, fmt.Errorf("%w: frame %d %s", ErrFrameRefused, i, why)
+			}
+			if !seen && !retried {
+				retried = true
+				res.Retries++
+				if err := send(frames[i]); err != nil {
+					res.PacingMs = pacing.Milliseconds()
+					res.AckMs = ackWait.Milliseconds()
+					res.Elapsed = time.Since(started)
+					return res, fmt.Errorf("frame %d resend: %w", i, err)
+				}
+				ackStart = time.Now()
+				ok, why, seen = waitAck(fn, opts.AckTimeout)
+				ackWait += time.Since(ackStart)
+				if seen && !ok {
+					res.Refusal = why
+					res.PacingMs = pacing.Milliseconds()
+					res.AckMs = ackWait.Milliseconds()
+					res.Elapsed = time.Since(started)
+					return res, fmt.Errorf("%w: frame %d %s", ErrFrameRefused, i, why)
+				}
 			}
 			if !seen {
 				// The unit stopped answering mid-transfer; keep the remaining

@@ -8,12 +8,17 @@
 package emulator
 
 import (
+	"bytes"
 	"sync"
 	"time"
 
 	"github.com/nikolai/fm3-edit-mcp/internal/patch"
 	"github.com/nikolai/fm3-edit-mcp/internal/sysex"
 )
+
+// dumpChunks is the number of 0x78 frames in a complete FM3 dump (8 x 3072 B
+// packed, matching patch.ChunkBodyBytes).
+const dumpChunks = 8
 
 // Link is a transport.Link backed by two pipes.
 type Link struct {
@@ -50,6 +55,9 @@ type Link struct {
 	// partialDump, when > 0, truncates the fn=0x03 reply to that many chunk
 	// frames (footer still sent), mimicking the unit right after STORE.
 	partialDump int
+	// dropAcks makes the emulator swallow that many frame acknowledgements
+	// (fn 0x78/0x79). The frames are still accepted, so only the ack is lost.
+	dropAcks int
 }
 
 // NewLink creates a link that answers requests using the default 8-chunk shape.
@@ -204,14 +212,30 @@ func (l *Link) SetPartialDump(n int) {
 }
 
 // ack answers a dump frame with `64 [fn] 00` when acknowledgements are on.
+// Suppressed acknowledgements are counted down one per frame, so a host that
+// resends the frame it is waiting on gets an ack the second time round.
 func (l *Link) ack(fn byte) {
 	l.mu.Lock()
 	on := l.ackFrames
+	if on && fn != 0x77 && l.dropAcks > 0 {
+		l.dropAcks--
+		on = false
+	}
 	l.mu.Unlock()
 	if !on {
 		return
 	}
 	l.Push(sysex.Build(sysex.ModelFM3, 0x64, []byte{fn, 0x00}))
+}
+
+// SetDropAcks swallows the next n frame acknowledgements (0x78 chunks and the
+// 0x79 footer); the frames themselves are still accepted. The header ack
+// (0x77) is never dropped: the host probes it once and does not resend it, so
+// dropping it would only test the silent-port path.
+func (l *Link) SetDropAcks(n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.dropAcks = n
 }
 
 func (l *Link) answer(raw []byte) {
@@ -308,7 +332,7 @@ func (l *Link) answer(raw []byte) {
 					}
 				}
 				if len(chunks) > 0 {
-					l.bufferChunks = chunks
+					l.bufferChunks = absorbResentChunk(chunks)
 				}
 			}
 		}
@@ -379,6 +403,31 @@ func (l *Link) editBufferDumpLocked() ([]byte, bool) {
 	}
 	reply = append(reply, sysex.Build(sysex.ModelFM3, 0x79, []byte{byte(xor & 0x7F), byte((xor >> 7) & 0x7F), byte((xor >> 14) & 0x7F)})...)
 	return reply, true
+}
+
+// absorbResentChunk drops one chunk when a dump arrived one chunk too long,
+// i.e. the host resent a frame whose ack it missed. Chunk payloads carry no
+// position (all eight say `00 08`), and trailing chunks of a preset are often
+// byte-identical, so the duplicate cannot be spotted in the stream: each
+// adjacent equal pair is tried and the image that decodes with a valid CRC is
+// kept. Whether a real unit tolerates a resent chunk is not hardware-verified;
+// this double accepts it in place so a load still lands whole.
+func absorbResentChunk(chunks [][]byte) [][]byte {
+	if len(chunks) != dumpChunks+1 {
+		return chunks
+	}
+	for i := 1; i < len(chunks); i++ {
+		if !bytes.Equal(chunks[i], chunks[i-1]) {
+			continue
+		}
+		cand := make([][]byte, 0, dumpChunks)
+		cand = append(cand, chunks[:i]...)
+		cand = append(cand, chunks[i+1:]...)
+		if dec, err := patch.DecodeRawPatch(cand); err == nil && dec.CRCValid {
+			return cand
+		}
+	}
+	return chunks
 }
 
 // retargetDump rewrites a dump's 0x77 head so it addresses slot, and rebuilds
