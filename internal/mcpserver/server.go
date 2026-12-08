@@ -444,7 +444,12 @@ type ApplyRecipeOut struct {
 	ChangedFields []string      `json:"changed_fields"`
 	Changes       []FieldChange `json:"changes,omitempty"`
 	Save          *SaveOut      `json:"save,omitempty"`
-	Note          string        `json:"note,omitempty"`
+	// Load, StoreMs and ReadbackMs mirror the save path's timings so the apply
+	// path reports them at the top level too; a dry run leaves them zero.
+	Load       LoadInfo `json:"load"`
+	StoreMs    int64    `json:"store_ms"`
+	ReadbackMs int64    `json:"readback_ms"`
+	Note       string   `json:"note,omitempty"`
 }
 
 // ApplyRecipe reads the slot, applies the recipe offline and reports the diff.
@@ -511,6 +516,9 @@ func (a *App) ApplyRecipe(in ApplyRecipeIn) (ApplyRecipeOut, error) {
 		return out, err
 	}
 	out.Save = &res
+	out.Load = res.Load
+	out.StoreMs = res.StoreMs
+	out.ReadbackMs = res.ReadbackMs
 	out.Status = res.Status
 	if !res.OK {
 		out.Note = "the dump was sent but the readback did not confirm it"
@@ -571,9 +579,10 @@ type CreateFromDonorIn struct {
 // CreateFromDonorOut is the fm3_create_from_donor result.
 //
 // LoadMs times the guarded prepare step (stage the .syx, read the target, back
-// it up, pin both sides), StoreMs the guarded write (edit-buffer load, STORE,
-// readback). ReadbackMs stays 0 because the readback runs inside that write and
-// is reported through Readback.
+// it up, pin both sides) - it is not the wire load. The wire load is reported
+// in Load with its own split (mode, acked, frames, probe/ack/pacing/settle ms),
+// StoreMs is the STORE-send to readback-match interval and ReadbackMs the final
+// verification dump. All three are zero on a preview.
 type CreateFromDonorOut struct {
 	Status        string      `json:"status"`
 	OK            bool        `json:"ok"`
@@ -583,6 +592,7 @@ type CreateFromDonorOut struct {
 	NameAfter     string      `json:"name_after"`
 	ChangedFields []string    `json:"changed_fields"`
 	Readback      ReadbackOut `json:"readback"`
+	Load          LoadInfo    `json:"load"`
 	LoadMs        int64       `json:"load_ms"`
 	StoreMs       int64       `json:"store_ms"`
 	ReadbackMs    int64       `json:"readback_ms"`
@@ -648,9 +658,11 @@ func (a *App) CreateFromDonor(in CreateFromDonorIn) (CreateFromDonorOut, error) 
 	}
 	// Real run: never a bare STORE. The applied donor image is handed to the
 	// same guarded save path fm3_apply_recipe uses, addressed to target_slot.
-	res, prep, write, err := a.writeApplied(in.TargetSlot, afterRaw, in.Dir)
+	res, prep, _, err := a.writeApplied(in.TargetSlot, afterRaw, in.Dir)
 	out.LoadMs = prep.Milliseconds()
-	out.StoreMs = write.Milliseconds()
+	out.Load = res.Load
+	out.StoreMs = res.StoreMs
+	out.ReadbackMs = res.ReadbackMs
 	out.BackupPath = res.BackupPath
 	out.Readback = res.Readback
 	// Success is readback only.

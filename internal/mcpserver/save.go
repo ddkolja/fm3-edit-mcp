@@ -49,12 +49,20 @@ type ReadbackOut struct {
 	MatchError string `json:"match_error,omitempty"`
 }
 
-// LoadInfo reports how the edit-buffer load went on the wire.
+// LoadInfo reports how the edit-buffer load went on the wire, plus where its
+// time went. ProbeMs is the header ack round-trip, AckMs the summed waits for
+// frames 2..N, PacingMs the summed chunk-gap sleeps and SettleMs the final
+// settle before the result is reported; all four come from device.LoadResult
+// and are zero when the load was skipped (nothing went on the wire).
 type LoadInfo struct {
-	Mode    string `json:"mode,omitempty"`
-	Acked   bool   `json:"acked"`
-	Frames  int    `json:"frames"`
-	Refusal string `json:"refusal,omitempty"`
+	Mode     string `json:"mode,omitempty"`
+	Acked    bool   `json:"acked"`
+	Frames   int    `json:"frames"`
+	Refusal  string `json:"refusal,omitempty"`
+	ProbeMs  int64  `json:"probe_ms"`
+	AckMs    int64  `json:"ack_ms"`
+	PacingMs int64  `json:"pacing_ms"`
+	SettleMs int64  `json:"settle_ms"`
 }
 
 // LoadModeSkippedIdentical is reported when the edit buffer already held exactly
@@ -64,6 +72,11 @@ type LoadInfo struct {
 const LoadModeSkippedIdentical = "skipped_identical"
 
 // SaveOut is the phase-2 result.
+//
+// StoreMs is the STORE-send to readback-match interval (the unit's silent
+// commit window dominates a save), ReadbackMs the final verification dump.
+// Load carries the load's own split; on a skipped_identical save it reports the
+// mode with zeroed counters and timings.
 type SaveOut struct {
 	Status       string      `json:"status"`
 	OK           bool        `json:"ok"`
@@ -76,7 +89,9 @@ type SaveOut struct {
 	Load         LoadInfo    `json:"load"`
 	StoreSent    bool        `json:"store_sent"`
 	StoreSlot    int         `json:"store_slot"`
+	StoreMs      int64       `json:"store_ms"`
 	Readback     ReadbackOut `json:"readback"`
+	ReadbackMs   int64       `json:"readback_ms"`
 	Note         string      `json:"note,omitempty"`
 }
 
@@ -376,7 +391,16 @@ func (a *App) SavePreset(token string) (SaveOut, error) {
 		}
 		loadRes, loadErr := s.LoadEditBuffer(device.SplitFrames(dump), device.LoadOptions{})
 		out.WrittenBytes = len(dump)
-		out.Load = LoadInfo{Mode: loadRes.Mode, Acked: loadRes.Acked, Frames: loadRes.Frames, Refusal: loadRes.Refusal}
+		out.Load = LoadInfo{
+			Mode:     loadRes.Mode,
+			Acked:    loadRes.Acked,
+			Frames:   loadRes.Frames,
+			Refusal:  loadRes.Refusal,
+			ProbeMs:  loadRes.ProbeMs,
+			AckMs:    loadRes.AckMs,
+			PacingMs: loadRes.PacingMs,
+			SettleMs: loadRes.SettleMs,
+		}
 		if loadErr != nil {
 			a.record("fm3_save_preset", false, "load: "+loadErr.Error())
 			return out, loadErr
@@ -402,6 +426,9 @@ func (a *App) SavePreset(token string) (SaveOut, error) {
 	time.Sleep(200 * time.Millisecond)
 
 	storePayload := []byte{0x26, 0, 0, 0, 0, 0, byte(plan.TargetSlot & 0x7F), byte((plan.TargetSlot >> 7) & 0x7F), 0, 0, 0, 0, 0, 0, 0}
+	// store_ms is the whole silent commit window: from the STORE frame going out
+	// to the poll that first sees the slot carry the written preset.
+	storeStart := time.Now()
 	if err := s.Send(0x01, storePayload); err != nil {
 		a.record("fm3_save_preset", false, "store: "+err.Error())
 		return out, err
@@ -422,7 +449,9 @@ func (a *App) SavePreset(token string) (SaveOut, error) {
 		a.record("fm3_save_preset", false, out.Note)
 		return out, ErrStoreNotCommitted
 	}
+	out.StoreMs = time.Since(storeStart).Milliseconds()
 
+	readStart := time.Now()
 	got, gotName, err := a.slotRaw(s, plan.TargetSlot)
 	if err != nil {
 		out.Readback.MatchError = err.Error()
@@ -430,6 +459,7 @@ func (a *App) SavePreset(token string) (SaveOut, error) {
 		return out, nil
 	}
 	out.Readback.Read = true
+	out.ReadbackMs = time.Since(readStart).Milliseconds()
 	out.Readback.Name = gotName
 	out.Readback.CRCsValid = got.CRCValid
 	out.Readback.RawBytes = len(got.RawPatch)
