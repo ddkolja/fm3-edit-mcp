@@ -1,6 +1,7 @@
 package device
 
 import (
+	"errors"
 	"log/slog"
 	"os"
 	"sync"
@@ -30,6 +31,30 @@ func TestRequestStoredDump(t *testing.T) {
 	}
 	if len(dump.Chunks) != 8 {
 		t.Fatalf("chunks=%d, want 8", len(dump.Chunks))
+	}
+}
+
+func TestRequestStoredDumpRejectsPartialChain(t *testing.T) {
+	// After STORE the unit answers 0x03 with a short chain for up to ~2.5 s.
+	// Such a dump must be rejected, not returned as if it were whole.
+	s, l := newSession(t)
+	l.SetPartialDump(6)
+	dump, err := s.RequestStoredDump(200, 2*time.Second)
+	if !errors.Is(err, ErrIncompleteDump) {
+		t.Fatalf("partial chain: err=%v, want ErrIncompleteDump", err)
+	}
+	if dump != nil {
+		t.Fatalf("partial chain: dump returned (%d chunks), want nil", len(dump.Chunks))
+	}
+
+	// The default 8-chunk shape must still be accepted in full.
+	full, _ := newSession(t)
+	d, err := full.RequestStoredDump(200, 2*time.Second)
+	if err != nil {
+		t.Fatalf("full chain: %v", err)
+	}
+	if n := len(d.Chunks); n != 8 {
+		t.Fatalf("full chain: chunks=%d, want 8", n)
 	}
 }
 

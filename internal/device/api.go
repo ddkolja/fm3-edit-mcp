@@ -23,6 +23,10 @@ const (
 	PresetSwitchSubFunction = 0x27
 )
 
+// PresetDumpChunks is the chunk count (0x78 frames) of a complete stored-preset
+// dump. Anything else is a truncated reply.
+const PresetDumpChunks = 8
+
 // PresetDump is a raw stored-preset dump received from the device.
 type PresetDump struct {
 	Preset int
@@ -31,11 +35,17 @@ type PresetDump struct {
 	Footer sysex.Frame
 }
 
-// ErrIncompleteDump means the device stopped talking before the footer arrived.
-var ErrIncompleteDump = errors.New("DEVICE_INCOMPLETE_DUMP: footer 0x79 not received")
+// ErrIncompleteDump means the reply chain was not whole: no footer 0x79, or a
+// chunk count other than PresetDumpChunks (the unit answers 0x03 with a short
+// chain for up to ~2.5 s after STORE).
+var ErrIncompleteDump = errors.New("DEVICE_INCOMPLETE_DUMP: incomplete 0x77/0x78/0x79 chain")
 
 // RequestStoredDump asks the device for stored preset slot and collects the
 // 0x77/0x78/0x79 chain. Read-only: mutates nothing on the device.
+//
+// A dump is only returned whole (PresetDumpChunks chunks plus the footer);
+// anything shorter is ErrIncompleteDump and a nil dump, so a caller that
+// verifies right after STORE cannot mistake a truncated chain for a preset.
 //
 // Status: Protocol verified (FM9 hardware); Experimental on FM3 fw 13.00 —
 // the request shape is byte-confirmed, the FM3 reply has not yet been captured.
@@ -69,6 +79,14 @@ func (s *Session) RequestStoredDump(slot int, timeout time.Duration) (*PresetDum
 			out.Chunks = append(out.Chunks, f)
 		case FnPresetDumpFooter:
 			out.Footer = f
+			if out.Head.Payload == nil {
+				// A footer that precedes any head is a leftover from an
+				// earlier exchange, not the answer to this request.
+				continue
+			}
+			if len(out.Chunks) != PresetDumpChunks {
+				return nil, ErrIncompleteDump
+			}
 			return out, nil
 		}
 	}

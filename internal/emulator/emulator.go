@@ -35,6 +35,9 @@ type Link struct {
 	lastStoreSlot int
 	// bufferChunks is the edit buffer as chunk payloads, replaced by an upload.
 	bufferChunks [][]byte
+	// dumpUploads counts complete host->device dumps (0x77..0x79) the unit
+	// accepted. Seeded buffers do not count: only traffic from the host does.
+	dumpUploads int
 	// ignoreUpload mimics FM3 fw 13.00 before the 7F 7F retarget: the dump is
 	// accepted but the buffer keeps its previous content.
 	ignoreUpload bool
@@ -44,6 +47,9 @@ type Link struct {
 	// storeDelay postpones the STORE commit by that much, in a goroutine, so
 	// tests can prove the host polls for the commit instead of sleeping.
 	storeDelay time.Duration
+	// partialDump, when > 0, truncates the fn=0x03 reply to that many chunk
+	// frames (footer still sent), mimicking the unit right after STORE.
+	partialDump int
 }
 
 // NewLink creates a link that answers requests using the default 8-chunk shape.
@@ -69,6 +75,26 @@ func (l *Link) Slot(slot int) ([]byte, bool) {
 	defer l.mu.Unlock()
 	b, ok := l.stored[slot]
 	return append([]byte(nil), b...), ok
+}
+
+// DumpUploads reports how many complete host->device dumps (0x77..0x79) the
+// unit accepted. A buffer seeded in a test does not count.
+func (l *Link) DumpUploads() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.dumpUploads
+}
+
+// SeedEditBuffer installs the edit buffer's chunk payloads as if a previous
+// upload had landed there. It sends no frames, so DumpUploads stays untouched.
+func (l *Link) SeedEditBuffer(chunks [][]byte) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([][]byte, 0, len(chunks))
+	for _, c := range chunks {
+		out = append(out, append([]byte(nil), c...))
+	}
+	l.bufferChunks = out
 }
 
 // StoreCalls reports how many STORE frames the host sent.
@@ -168,6 +194,15 @@ func (l *Link) SetIgnoreUpload(ignore bool) {
 	l.ignoreUpload = ignore
 }
 
+// SetPartialDump truncates the fn=0x03 reply to the first n chunk frames (the
+// footer is still appended). n <= 0 restores the full 8-chunk reply. The real
+// unit answers with a short chain for up to ~2.5 s after STORE.
+func (l *Link) SetPartialDump(n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.partialDump = n
+}
+
 // ack answers a dump frame with `64 [fn] 00` when acknowledgements are on.
 func (l *Link) ack(fn byte) {
 	l.mu.Lock()
@@ -209,8 +244,15 @@ func (l *Link) answer(raw []byte) {
 		}
 		reply := make([]byte, 0, 16+8*(l.chunk+11))
 		reply = append(reply, sysex.Build(sysex.ModelFM3, 0x77, []byte{0x03, byte(slot & 0x7F), 0x00, 0x40, 0x00, 0x03})...)
-		for i := 0; i < 8; i++ {
-			body := make([]byte, l.chunk)
+		l.mu.Lock()
+		limit := 8
+		if l.partialDump > 0 && l.partialDump < limit {
+			limit = l.partialDump
+		}
+		chunkLen := l.chunk
+		l.mu.Unlock()
+		for i := 0; i < limit; i++ {
+			body := make([]byte, chunkLen)
 			for j := range body {
 				body[j] = byte((i*31 + j) & 0x7F)
 			}
@@ -252,6 +294,9 @@ func (l *Link) answer(raw []byte) {
 			l.pending = append(l.pending, raw...)
 		}
 		l.writing = false
+		if len(l.pending) > 0 {
+			l.dumpUploads++
+		}
 		ignore := l.ignoreUpload
 		pending := append([]byte(nil), l.pending...)
 		if !ignore && len(pending) > 0 {
@@ -284,9 +329,14 @@ func (l *Link) answer(raw []byte) {
 			// the edit-buffer head (7F 7F) is rewritten to the slot number.
 			commit = retargetDump(l.pending, slot)
 			l.pending = nil
-			if delay <= 0 {
-				l.stored[slot] = commit
-			}
+		} else if dump, ok := l.editBufferDumpLocked(); ok {
+			// STORE persists the edit buffer, not the last host dump: a preset
+			// that already lives in the buffer can be stored without uploading
+			// it again (the unit then only has to write flash).
+			commit = retargetDump(dump, slot)
+		}
+		if commit != nil && delay <= 0 {
+			l.stored[slot] = commit
 		}
 		l.mu.Unlock()
 		if commit == nil || delay <= 0 {
@@ -308,8 +358,13 @@ func (l *Link) answer(raw []byte) {
 // footer of the decoded patch.
 func (l *Link) editBufferDump() ([]byte, bool) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.editBufferDumpLocked()
+}
+
+// editBufferDumpLocked is editBufferDump for callers already holding l.mu.
+func (l *Link) editBufferDumpLocked() ([]byte, bool) {
 	chunks := append([][]byte(nil), l.bufferChunks...)
-	l.mu.Unlock()
 	if len(chunks) == 0 {
 		return nil, false
 	}
