@@ -23,10 +23,33 @@ const (
 )
 
 // LoadOptions tunes the edit-buffer transfer. Zero values fall back to the
-// defaults below, which mirror the FM3-relevant numbers of the two independent
-// open implementations (fractone, forgefx-midi): 64-byte writes with a short
-// pause every 4 slices (the FM3 CDC drops a flooded write), a 400 ms header
-// probe for per-frame acks, and 150 ms gaps when the unit stays silent.
+// defaults below, which are the fastest pacing measured on a live FM3
+// (firmware 13.00, measured 2026-12-08, 3 runs per candidate, every run proven
+// by an edit-buffer change and acked frames — .hermes/reports/task-03.md):
+//
+//	chunk_bytes  gap_ms  burst  ms (run 1/2/3)
+//	64           12      4      1742 / 1664 / 1676
+//	128          6       4      740 / 744 / 754
+//	256          4       8      466 / 463 / 505
+//	512          2       8      448 / 448 / 448   <- adopted
+//	1024         0       1      726 / 728 / 728
+//
+// 512 B / 2 ms / 8 is ~3.7x faster than the old 64 B / 12 ms / 4 preset (which
+// came from the two open implementations, fractone and forgefx-midi) and was
+// stable across all three runs. A single dump frame is about 1.1 kB, so at
+// 512 B it is only three slices: BurstSlices 8 never fires and the pacing cost
+// collapses to zero, leaving acks and the settle sleep as what remains.
+//
+// Note that a ChunkGap of 0 is coerced to the default, so 0 cannot mean "no
+// gap": the 1024 B row above actually ran at the default 12 ms pacing, which
+// is why a truly unpaced candidate is not reachable and why it lost.
+//
+// HeaderProbe 200 ms, AckTimeout 750 ms and Settle 100 ms were re-measured
+// separately with that pacing (2026-12-08, 3 proven loads each: acked frames and
+// a real edit-buffer change, alternating with slot 199). The unit acks the
+// header immediately, so the probe is spent only on a silent port; a 750 ms
+// per-frame ack timeout still catches a refusal, and 100 ms of settle is enough
+// before the caller re-reads the buffer.
 type LoadOptions struct {
 	ChunkBytes    int
 	ChunkGap      time.Duration
@@ -40,25 +63,26 @@ type LoadOptions struct {
 
 func (o LoadOptions) withDefaults() LoadOptions {
 	if o.ChunkBytes <= 0 {
-		o.ChunkBytes = 64
+		o.ChunkBytes = 512
 	}
 	if o.ChunkGap <= 0 {
-		o.ChunkGap = 12 * time.Millisecond
+		// 0 is coerced here on purpose: it cannot select "no gap".
+		o.ChunkGap = 2 * time.Millisecond
 	}
 	if o.BurstSlices <= 0 {
-		o.BurstSlices = 4
+		o.BurstSlices = 8
 	}
 	if o.HeaderProbe <= 0 {
-		o.HeaderProbe = 400 * time.Millisecond
+		o.HeaderProbe = 200 * time.Millisecond
 	}
 	if o.AckTimeout <= 0 {
-		o.AckTimeout = 2 * time.Second
+		o.AckTimeout = 750 * time.Millisecond
 	}
 	if o.UnackedGap <= 0 {
 		o.UnackedGap = 150 * time.Millisecond
 	}
 	if o.Settle <= 0 {
-		o.Settle = 300 * time.Millisecond
+		o.Settle = 100 * time.Millisecond
 	}
 	return o
 }

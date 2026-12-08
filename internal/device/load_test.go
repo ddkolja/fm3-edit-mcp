@@ -33,11 +33,14 @@ func TestLoadTimings(t *testing.T) {
 	if res.ProbeMs < 0 {
 		t.Fatalf("ProbeMs=%d, want >= 0", res.ProbeMs)
 	}
-	if res.PacingMs <= 0 {
-		t.Fatalf("PacingMs=%d, want > 0 (default ChunkGap is 12ms)", res.PacingMs)
+	// The default 512 B / 8-slice burst never reaches a burst boundary on a
+	// ~1.1 kB frame, so the default pacing is legitimately zero; that ChunkGap
+	// is really honoured is proven by the narrow-slice load below.
+	if res.PacingMs < 0 {
+		t.Fatalf("PacingMs=%d, want >= 0", res.PacingMs)
 	}
 	if res.SettleMs <= 0 {
-		t.Fatalf("SettleMs=%d, want > 0 (default Settle is 300ms)", res.SettleMs)
+		t.Fatalf("SettleMs=%d, want > 0 (default Settle is 100ms)", res.SettleMs)
 	}
 	if res.AckMs < 0 {
 		t.Fatalf("AckMs=%d, want >= 0", res.AckMs)
@@ -47,6 +50,21 @@ func TestLoadTimings(t *testing.T) {
 	}
 	t.Logf("acked load: probe=%dms ack=%dms pacing=%dms settle=%dms frames=%d mode=%s elapsed=%v",
 		res.ProbeMs, res.AckMs, res.PacingMs, res.SettleMs, res.Frames, res.Mode, res.Elapsed)
+
+	// Narrow slices with a burst boundary every slice force the pacing path to
+	// fire, so a zero or ignored ChunkGap cannot pass unnoticed.
+	fast, _ := newSession(t)
+	pres, perr := fast.LoadEditBuffer(frames, LoadOptions{
+		ChunkBytes:  128,
+		ChunkGap:    time.Millisecond,
+		BurstSlices: 1,
+	})
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	if pres.PacingMs <= 0 {
+		t.Fatalf("PacingMs=%d, want > 0 on a 128 B / 1-slice burst load", pres.PacingMs)
+	}
 
 	// A silent unit blocks the header probe for the whole HeaderProbe window,
 	// so ProbeMs must reflect that wait rather than a constant.
