@@ -80,6 +80,12 @@ type SaveOut struct {
 // hash is identical before and after a 0x77/0x78/0x79 upload.
 var ErrUploadInert = errors.New("UPLOAD_INERT: the device ignored the preset upload; STORE was not sent and nothing was written")
 
+// ErrStoreNotCommitted means the STORE frame went out but the target slot never
+// read back as the written preset within the polling window. Live FM3 fw 13.00
+// commits a STORE asynchronously, so a fixed sleep is either too short (a
+// premature readback reports a stale preset) or needlessly long.
+var ErrStoreNotCommitted = errors.New("STORE_NOT_COMMITTED: the slot never matched the written preset within the timeout")
+
 // AttachSession wires a session over an already-open link. Tests use this with
 // the in-memory emulator; production code goes through Connect().
 func (a *App) AttachSession(link transport.Link) {
@@ -101,7 +107,13 @@ func editBufferHash(s *device.Session) (string, error) {
 // slotRaw reads a stored slot and returns its decoded container plus the
 // preset name (decoded from the first chunk, the only place the name lives).
 func (a *App) slotRaw(s *device.Session, slot int) (*patch.Decoded, string, error) {
-	d, err := s.RequestStoredDump(slot, 3*time.Second)
+	return a.slotRawWithin(s, slot, 3*time.Second)
+}
+
+// slotRawWithin is slotRaw with an explicit dump timeout, so the STORE poller
+// can keep every read inside its window.
+func (a *App) slotRawWithin(s *device.Session, slot int, timeout time.Duration) (*patch.Decoded, string, error) {
+	d, err := s.RequestStoredDump(slot, timeout)
 	if err != nil {
 		return nil, "", err
 	}
@@ -121,6 +133,51 @@ func (a *App) slotRaw(s *device.Session, slot int) (*patch.Decoded, string, erro
 	}
 	name, _ := patch.PresetName(chunks[0])
 	return dec, name, nil
+}
+
+// waitStoredMatch polls the stored slot every 100 ms until its decoded
+// raw_patch equals want, or the timeout elapses. A timeout returns (false, nil)
+// so the caller can report verify_failed; an error is returned only when the
+// device cannot be read at all (no usable dump came back on any poll).
+func (a *App) waitStoredMatch(s *device.Session, slot int, want []byte, timeout time.Duration) (bool, error) {
+	const pollInterval = 100 * time.Millisecond
+	if len(want) == 0 {
+		return false, errors.New("waitStoredMatch: empty expected raw_patch")
+	}
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	readsOK := false
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		// Keep every read inside the polling window; 500 ms is ample for an
+		// 8-chunk stored dump while still allowing several retries.
+		readTimeout := 500 * time.Millisecond
+		if remaining < readTimeout {
+			readTimeout = remaining
+		}
+		got, _, err := a.slotRawWithin(s, slot, readTimeout)
+		if err != nil {
+			lastErr = err
+		} else {
+			readsOK = true
+			if string(got.RawPatch) == string(want) {
+				return true, nil
+			}
+		}
+		if pause := time.Until(deadline); pause > 0 {
+			if pause > pollInterval {
+				pause = pollInterval
+			}
+			time.Sleep(pause)
+		}
+	}
+	if !readsOK && lastErr != nil {
+		return false, lastErr
+	}
+	return false, nil
 }
 
 // fileRaw parses a .syx file and returns its decoded container and name.
@@ -334,7 +391,20 @@ func (a *App) SavePreset(token string) (SaveOut, error) {
 	}
 	out.StoreSent = true
 	out.StoreSlot = plan.TargetSlot
-	time.Sleep(900 * time.Millisecond)
+
+	// The unit commits a STORE asynchronously; poll the slot instead of sleeping.
+	matched, waitErr := a.waitStoredMatch(s, plan.TargetSlot, src.RawPatch, 1500*time.Millisecond)
+	if waitErr != nil {
+		out.Readback.MatchError = waitErr.Error()
+		a.record("fm3_save_preset", false, "readback: "+waitErr.Error())
+		return out, waitErr
+	}
+	if !matched {
+		out.Status = "verify_failed"
+		out.Note = "STORE sent but the slot never matched within 1.5 s"
+		a.record("fm3_save_preset", false, out.Note)
+		return out, ErrStoreNotCommitted
+	}
 
 	got, gotName, err := a.slotRaw(s, plan.TargetSlot)
 	if err != nil {

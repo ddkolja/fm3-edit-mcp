@@ -127,6 +127,57 @@ func TestSaveRoundTripOnEmulator(t *testing.T) {
 	}
 }
 
+// storeElapsed runs one full guarded save on a fresh emulator whose STORE
+// commit lands `delay` after the frame is sent, and returns the SavePreset
+// wall clock. Only the STORE phase is varied, so the difference between two
+// calls isolates the store wait.
+func storeElapsed(t *testing.T, delay time.Duration) time.Duration {
+	t.Helper()
+	seedBytes, err := os.ReadFile(seededPreset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := emulator.NewLink()
+	link.SeedSlot(targetSlot, seedBytes)
+	link.SetStoreDelay(delay)
+	app := newTestApp(t, link)
+
+	plan, err := app.PrepareSave(PrepareSaveIn{TargetSlot: targetSlot, Source: srcPreset, Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("prepare (delay %v): %v", delay, err)
+	}
+
+	start := time.Now()
+	out, err := app.SavePreset(plan.Token)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("save (delay %v): %v", delay, err)
+	}
+	if !out.OK {
+		t.Fatalf("save (delay %v) not verified: %+v", delay, out)
+	}
+	return elapsed
+}
+
+// TestSaveWaitsForStoreCommit proves the STORE phase tracks the device's
+// commit rather than a blind fixed sleep: the wall clock grows by roughly the
+// commit delay when the delay goes from 0 to 1200 ms.
+//
+// Why this shape: a blind fixed sleep cannot pass - it burns the same time with
+// delay 0 as with 1200 ms, so the delta stays near zero; and a readback that
+// ignores the commit fails outright on the 1200 ms run. (A bound on the total
+// wall clock would instead be measuring the ~1.5 s load phase, untouched
+// until cards 08/09 - see contract A-3.)
+func TestSaveWaitsForStoreCommit(t *testing.T) {
+	base := storeElapsed(t, 0)
+	slow := storeElapsed(t, 1200*time.Millisecond)
+
+	delta := slow - base
+	if delta < 900*time.Millisecond || delta > 1700*time.Millisecond {
+		t.Fatalf("store wait does not follow the commit: base=%v slow=%v delta=%v", base, slow, delta)
+	}
+}
+
 // TestSaveRefusesChangedDevice proves the plan is void once the slot moves
 // between prepare and save.
 func TestSaveRefusesChangedDevice(t *testing.T) {
