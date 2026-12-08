@@ -1,0 +1,263 @@
+package mcpserver
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/nikolai/fm3-edit-mcp/internal/device"
+	"github.com/nikolai/fm3-edit-mcp/internal/emulator"
+	"github.com/nikolai/fm3-edit-mcp/internal/patch"
+	"github.com/nikolai/fm3-edit-mcp/internal/preset"
+	"github.com/nikolai/fm3-edit-mcp/internal/safety"
+)
+
+const (
+	// Real FM3 fw 13.00 dumps captured from the hardware.
+	srcPreset    = "testdata/slot200-metallica-mop.syx" // "Metallica MOP" - written by the test
+	seededPreset = "testdata/slot199-before-write.syx"  // slot 199 before the save
+	targetSlot   = 199
+)
+
+func newTestApp(t *testing.T, link *emulator.Link) *App {
+	t.Helper()
+	app := New(slog.New(slog.NewTextHandler(io.Discard, nil)), "")
+	app.AttachSession(link)
+	t.Cleanup(func() { _ = app.Disconnect() })
+	return app
+}
+
+func chunkPayloads(t *testing.T, path string) [][]byte {
+	t.Helper()
+	f, err := preset.Parse(path)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	out := make([][]byte, 0, len(f.Chunks))
+	for _, c := range f.Chunks {
+		out = append(out, c.Payload)
+	}
+	return out
+}
+
+func rawOf(t *testing.T, path string) *patch.Decoded {
+	t.Helper()
+	dec, err := patch.DecodeRawPatch(chunkPayloads(t, path))
+	if err != nil {
+		t.Fatalf("decode %s: %v", path, err)
+	}
+	return dec
+}
+
+// TestSaveRoundTripOnEmulator covers the whole guarded save: prepare (backup +
+// SHA-256 pins), write, STORE, readback compare.
+func TestSaveRoundTripOnEmulator(t *testing.T) {
+	seedBytes, err := os.ReadFile(seededPreset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := emulator.NewLink()
+	link.SeedSlot(targetSlot, seedBytes)
+	app := newTestApp(t, link)
+
+	plan, err := app.PrepareSave(PrepareSaveIn{TargetSlot: targetSlot, Source: srcPreset, Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if plan.Token == "" || plan.SourceSHA256 == "" || plan.TargetSHA256 == "" {
+		t.Fatalf("plan is not pinned: %+v", plan)
+	}
+	if plan.TargetName == "" || plan.BufferName == "" {
+		t.Fatalf("plan lost the preset names: target=%q source=%q", plan.TargetName, plan.BufferName)
+	}
+	if plan.TargetName == plan.BufferName {
+		t.Fatalf("target and source names are identical (%q): the test fixtures must differ", plan.TargetName)
+	}
+	if _, err := os.Stat(plan.BackupPath); err != nil {
+		t.Fatalf("backup missing: %v", err)
+	}
+
+	out, err := app.SavePreset(plan.Token)
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if !out.OK || out.Status != "verified_by_readback" {
+		t.Fatalf("save not verified: %+v", out)
+	}
+	if !out.Readback.RawEqual || !out.Readback.BodyEqual || !out.Readback.CRCsValid {
+		t.Fatalf("readback mismatch: %+v", out.Readback)
+	}
+	if out.Readback.Name != plan.BufferName {
+		t.Fatalf("readback name %q != source name %q", out.Readback.Name, plan.BufferName)
+	}
+	if !out.StoreSent || out.StoreSlot != targetSlot {
+		t.Fatalf("store frame not confirmed: sent=%t slot=%d", out.StoreSent, out.StoreSlot)
+	}
+
+	// The device copy must now carry the source chunk payloads (the head holds
+	// the slot, so whole-file bytes legitimately differ).
+	got, ok := link.Slot(targetSlot)
+	if !ok {
+		t.Fatal("slot vanished from the emulator")
+	}
+	gotFile, err := preset.ParseBytes("emulator", got)
+	if err != nil {
+		t.Fatalf("emulator slot is not a valid .syx: %v", err)
+	}
+	want := chunkPayloads(t, srcPreset)
+	if len(gotFile.Chunks) != len(want) {
+		t.Fatalf("chunk count %d != %d", len(gotFile.Chunks), len(want))
+	}
+	for i := range want {
+		// The first two bytes of a chunk are the chunk discriminator (index),
+		// rewritten by BuildDump; the packed patch data must match.
+		if !bytes.Equal(gotFile.Chunks[i].Payload[patch.ChunkDiscriminatorBytes:], want[i][patch.ChunkDiscriminatorBytes:]) {
+			t.Fatalf("chunk %d differs after save", i)
+		}
+	}
+
+	// And the slot really changed: the seeded preset had a different raw_patch.
+	if bytes.Equal(rawOf(t, seededPreset).RawPatch, rawOf(t, srcPreset).RawPatch) {
+		t.Fatal("fixtures are identical - the test would pass without writing")
+	}
+}
+
+// TestSaveRefusesChangedDevice proves the plan is void once the slot moves
+// between prepare and save.
+func TestSaveRefusesChangedDevice(t *testing.T) {
+	seedBytes, _ := os.ReadFile(seededPreset)
+	srcBytes, _ := os.ReadFile(srcPreset)
+	link := emulator.NewLink()
+	link.SeedSlot(targetSlot, seedBytes)
+	app := newTestApp(t, link)
+
+	plan, err := app.PrepareSave(PrepareSaveIn{TargetSlot: targetSlot, Source: srcPreset, Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link.SeedSlot(targetSlot, srcBytes) // someone changed the slot behind our back
+
+	if _, err := app.SavePreset(plan.Token); !errors.Is(err, safety.ErrStateChanged) {
+		t.Fatalf("want STATE_CHANGED, got %v", err)
+	}
+}
+
+// TestSaveUnknownToken proves a bogus token cannot write.
+func TestSaveUnknownToken(t *testing.T) {
+	link := emulator.NewLink()
+	app := newTestApp(t, link)
+	if _, err := app.SavePreset("deadbeef"); !errors.Is(err, safety.ErrNoPlan) {
+		t.Fatalf("want NO_SAVE_PLAN, got %v", err)
+	}
+	if link.StoreCalls() != 0 {
+		t.Fatalf("a refused save still sent %d STORE frames", link.StoreCalls())
+	}
+}
+
+// TestSaveNeverClaimsUnverifiedSuccess: with a silent device the write cannot
+// be proved, so the tool must report ok=false and no verified status.
+func TestSaveNeverClaimsUnverifiedSuccess(t *testing.T) {
+	seedBytes, _ := os.ReadFile(seededPreset)
+	link := emulator.NewLink()
+	link.SeedSlot(targetSlot, seedBytes)
+	app := newTestApp(t, link)
+
+	plan, err := app.PrepareSave(PrepareSaveIn{TargetSlot: targetSlot, Source: srcPreset, Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	link.SetMute(true) // device goes quiet after the plan was made
+
+	out, err := app.SavePreset(plan.Token)
+	if err == nil && out.OK {
+		t.Fatalf("reported a verified save with no readback: %+v", out)
+	}
+	if out.Status == "verified_by_readback" {
+		t.Fatalf("status claims verification without a readback: %+v", out)
+	}
+}
+
+// TestDumpSummaryReportsRealCounters guards the wrapper defect where read/export
+// returned a zeroed summary while the device had actually sent 8 chunks.
+func TestDumpSummaryReportsRealCounters(t *testing.T) {
+	seedBytes, _ := os.ReadFile(srcPreset)
+	link := emulator.NewLink()
+	link.SeedSlot(200, seedBytes)
+	app := newTestApp(t, link)
+
+	s, err := app.use()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.RequestStoredDump(200, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := dumpSummary(d)
+	if sum.Chunks != 8 || sum.BodyBytes != 24592 || sum.ByteLength != 24680 {
+		t.Fatalf("summary counters wrong: %+v", sum)
+	}
+}
+
+// TestNoStoreNoChange locks the device semantics the emulator now mirrors:
+// frames alone never land in a slot, only STORE commits them.
+func TestNoStoreNoChange(t *testing.T) {
+	seedBytes, _ := os.ReadFile(seededPreset)
+	link := emulator.NewLink()
+	link.SeedSlot(targetSlot, seedBytes)
+	app := newTestApp(t, link)
+
+	s, err := app.use()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := patch.DecodeRawPatch(chunkPayloads(t, srcPreset))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dump, err := patch.BuildDump(dec.RawPatch, targetSlot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WritePresetDump(device.SplitFrames(dump), 0); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := link.Slot(targetSlot)
+	if !bytes.Equal(got, seedBytes) {
+		t.Fatal("a dump without STORE changed the stored slot")
+	}
+}
+
+// TestSaveRefusesChangedSource proves the source file is pinned too: rewriting
+// it after prepare voids the plan and no STORE is sent.
+func TestSaveRefusesChangedSource(t *testing.T) {
+	seedBytes, _ := os.ReadFile(seededPreset)
+	srcBytes, _ := os.ReadFile(srcPreset)
+	dir := t.TempDir()
+	link := emulator.NewLink()
+	link.SeedSlot(targetSlot, seedBytes)
+	app := newTestApp(t, link)
+
+	srcCopy := filepath.Join(dir, "source.syx")
+	if err := os.WriteFile(srcCopy, srcBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := app.PrepareSave(PrepareSaveIn{TargetSlot: targetSlot, Source: srcCopy, Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcCopy, seedBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.SavePreset(plan.Token); !errors.Is(err, safety.ErrStateChanged) {
+		t.Fatalf("want STATE_CHANGED, got %v", err)
+	}
+	if link.StoreCalls() != 0 {
+		t.Fatalf("a voided plan still sent %d STORE frames", link.StoreCalls())
+	}
+}

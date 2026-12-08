@@ -1,0 +1,438 @@
+// Package mcpserver exposes the FM3 device API as MCP tools (stdio transport).
+//
+// Every tool result carries an explicit status for the underlying protocol
+// operation: hardware_verified / protocol_verified / experimental /
+// unsupported. A tool that only managed to send bytes never reports success.
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/nikolai/fm3-edit-mcp/internal/device"
+	"github.com/nikolai/fm3-edit-mcp/internal/patch"
+	"github.com/nikolai/fm3-edit-mcp/internal/preset"
+	"github.com/nikolai/fm3-edit-mcp/internal/safety"
+	"github.com/nikolai/fm3-edit-mcp/internal/sysex"
+	"github.com/nikolai/fm3-edit-mcp/internal/transport"
+)
+
+// App owns the device session and shared state.
+type App struct {
+	Log     *slog.Logger
+	Port    string
+	mu      sync.Mutex
+	session *device.Session
+	link    *transport.SerialLink
+	plans   *safety.Manager
+	history []Event
+}
+
+// Event is one entry of the operation log.
+type Event struct {
+	At     time.Time `json:"at"`
+	Tool   string    `json:"tool"`
+	OK     bool      `json:"ok"`
+	Detail string    `json:"detail"`
+}
+
+// New creates the application.
+func New(log *slog.Logger, port string) *App {
+	return &App{Log: log, Port: port, plans: safety.NewManager(5 * time.Minute)}
+}
+
+func (a *App) record(tool string, ok bool, detail string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.history = append(a.history, Event{At: time.Now(), Tool: tool, OK: ok, Detail: detail})
+	if len(a.history) > 500 {
+		a.history = a.history[len(a.history)-500:]
+	}
+}
+
+// Connect opens the control channel. Returns DEVICE_BUSY when FM3-Edit holds it.
+func (a *App) Connect() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.session != nil {
+		return nil
+	}
+	link, err := transport.Open(a.Port)
+	if err != nil {
+		return err
+	}
+	a.link = link
+	a.Port = link.Name()
+	a.session = device.NewSession(link, a.Log)
+	return nil
+}
+
+// Disconnect closes the channel.
+func (a *App) Disconnect() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.session == nil {
+		return nil
+	}
+	err := a.session.Close()
+	a.session = nil
+	a.link = nil
+	return err
+}
+
+func (a *App) use() (*device.Session, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.session == nil {
+		return nil, errors.New("NOT_CONNECTED: call fm3_connect first")
+	}
+	return a.session, nil
+}
+
+// ── tool input/output shapes ───────────────────────────────────────────────
+
+type Empty struct{}
+
+type ConnectIn struct {
+	Port string `json:"port,omitempty" jsonschema:"serial device path; empty = auto-detect /dev/tty.usbmodem*"`
+}
+
+type Status struct {
+	Connected  bool   `json:"connected"`
+	Port       string `json:"port,omitempty"`
+	Busy       bool   `json:"port_busy"`
+	BusyHolder string `json:"busy_holder,omitempty"`
+	SelfHeld   bool   `json:"self_held,omitempty"`
+}
+
+type SlotIn struct {
+	Slot int `json:"slot" jsonschema:"stored preset slot 0..511"`
+}
+
+type DumpOut struct {
+	Status   string         `json:"status"`
+	Device   string         `json:"device"`
+	Preset   int            `json:"slot"`
+	Summary  preset.Summary `json:"summary,omitempty"`
+	HeadHex  string         `json:"head_hex,omitempty"`
+	Chunks   int            `json:"chunks"`
+	BodySize int            `json:"body_bytes"`
+	Name     string         `json:"name,omitempty"`
+	CRCValid bool           `json:"crc_valid"`
+	RawBytes int            `json:"raw_bytes,omitempty"`
+	Note     string         `json:"note,omitempty"`
+	RawB64   string         `json:"raw_syx_base64,omitempty"`
+	SavedTo  string         `json:"saved_to,omitempty"`
+}
+
+type ExportIn struct {
+	Slot      int    `json:"slot" jsonschema:"stored preset slot 0..511"`
+	Path      string `json:"path" jsonschema:"absolute path for the .syx file"`
+	Overwrite bool   `json:"overwrite,omitempty"`
+}
+
+type ValidateIn struct {
+	Path string `json:"path" jsonschema:"absolute path to a .syx file"`
+}
+
+type BackupIn struct {
+	Slot int    `json:"slot" jsonschema:"stored preset slot"`
+	Dir  string `json:"dir,omitempty" jsonschema:"backup directory; default ~/fm3-mcp-backups"`
+}
+
+type HistoryOut struct {
+	Events []Event `json:"events"`
+	Count  int     `json:"count"`
+}
+
+// Register wires all tools into the server.
+func (a *App) Register(s *mcp.Server) {
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_connect",
+		Description: "Open the exclusive USB-CDC control channel. Returns DEVICE_BUSY if FM3-Edit/Fractal-Bot holds the port."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in ConnectIn) (*mcp.CallToolResult, Status, error) {
+			a.Port = in.Port
+			if err := a.Connect(); err != nil {
+				a.record("fm3_connect", false, err.Error())
+				return nil, Status{}, err
+			}
+			a.record("fm3_connect", true, a.Port)
+			return nil, a.status(), nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_disconnect", Description: "Release the serial port."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in Empty) (*mcp.CallToolResult, Status, error) {
+			_ = a.Disconnect()
+			return nil, a.status(), nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_get_connection_status", Description: "Connection state and who holds the port."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in Empty) (*mcp.CallToolResult, Status, error) {
+			return nil, a.status(), nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_get_device_info", Description: "Model, grid, scenes, channels and protocol status per capability."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in Empty) (*mcp.CallToolResult, map[string]any, error) {
+			return nil, a.deviceInfo(), nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_diagnostics", Description: "Port discovery, busy holder, protocol verification matrix."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in Empty) (*mcp.CallToolResult, map[string]any, error) {
+			return nil, a.diagnostics(), nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_read_stored_preset",
+		Description: "Read a stored preset via fn=0x03 and return the .syx envelope summary. Read-only. Status: experimental on FM3 fw 13.00."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in SlotIn) (*mcp.CallToolResult, DumpOut, error) {
+			s, err := a.use()
+			if err != nil {
+				return nil, DumpOut{}, err
+			}
+			d, err := s.RequestStoredDump(in.Slot, 3*time.Second)
+			if d == nil {
+				a.record("fm3_read_stored_preset", false, fmt.Sprint(err))
+				return nil, DumpOut{}, err
+			}
+			out := DumpOut{Status: "hardware_verified", Device: "Fractal FM3", Preset: in.Slot, Chunks: len(d.Chunks)}
+			for _, c := range d.Chunks {
+				out.BodySize += len(c.Payload)
+			}
+			out.HeadHex = fmt.Sprintf("% x", sysex.Build(d.Head.Model, d.Head.Fn, d.Head.Payload))
+			out.Summary = dumpSummary(d)
+			if len(d.Chunks) > 0 {
+				chunks := make([][]byte, 0, len(d.Chunks))
+				for _, c := range d.Chunks {
+					chunks = append(chunks, c.Payload)
+				}
+				if dec, decErr := patch.DecodeRawPatch(chunks); decErr == nil {
+					out.CRCValid = dec.CRCValid
+					out.RawBytes = len(dec.RawPatch)
+					out.Name, _ = patch.PresetName(chunks[0])
+				}
+			}
+			a.record("fm3_read_stored_preset", err == nil, fmt.Sprintf("slot=%d chunks=%d", in.Slot, len(d.Chunks)))
+			return nil, out, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_export_syx",
+		Description: "Read a stored preset and write it to a .syx file (fn=0x03 -> 0x77/0x78/0x79). Read-only on the device."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in ExportIn) (*mcp.CallToolResult, DumpOut, error) {
+			s, err := a.use()
+			if err != nil {
+				return nil, DumpOut{}, err
+			}
+			if in.Path == "" {
+				return nil, DumpOut{}, errors.New("path required")
+			}
+			if _, statErr := os.Stat(in.Path); statErr == nil && !in.Overwrite {
+				return nil, DumpOut{}, errors.New("FILE_EXISTS: pass overwrite=true")
+			}
+			d, err := s.RequestStoredDump(in.Slot, 3*time.Second)
+			if d == nil || d.Head.Payload == nil {
+				a.record("fm3_export_syx", false, fmt.Sprint(err))
+				return nil, DumpOut{}, fmt.Errorf("no dump: %v", err)
+			}
+			var buf []byte
+			buf = append(buf, sysex.Build(d.Head.Model, d.Head.Fn, d.Head.Payload)...)
+			for _, c := range d.Chunks {
+				buf = append(buf, sysex.Build(c.Model, c.Fn, c.Payload)...)
+			}
+			if d.Footer.Payload != nil {
+				buf = append(buf, sysex.Build(d.Footer.Model, d.Footer.Fn, d.Footer.Payload)...)
+			} else {
+				return nil, DumpOut{}, device.ErrIncompleteDump
+			}
+			if dir := filepath.Dir(in.Path); dir != "" {
+				_ = os.MkdirAll(dir, 0o755)
+			}
+			if err := os.WriteFile(in.Path, buf, 0o644); err != nil {
+				return nil, DumpOut{}, err
+			}
+			a.record("fm3_export_syx", true, in.Path)
+			out := DumpOut{Status: "hardware_verified", Device: "Fractal FM3", Preset: in.Slot,
+				Chunks: len(d.Chunks), Summary: dumpSummary(d), SavedTo: in.Path}
+			out.BodySize = out.Summary.BodyBytes
+			out.HeadHex = out.Summary.HeadHex
+			if len(d.Chunks) > 0 {
+				chunks := make([][]byte, 0, len(d.Chunks))
+				for _, c := range d.Chunks {
+					chunks = append(chunks, c.Payload)
+				}
+				if dec, decErr := patch.DecodeRawPatch(chunks); decErr == nil {
+					out.CRCValid = dec.CRCValid
+					out.RawBytes = len(dec.RawPatch)
+					out.Name, _ = patch.PresetName(chunks[0])
+				}
+			}
+			return nil, out, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_validate_syx",
+		Description: "Offline validation of a .syx preset file: framing, checksums, envelope completeness. Refuses firmware/system dumps."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in ValidateIn) (*mcp.CallToolResult, map[string]any, error) {
+			f, err := preset.Parse(in.Path)
+			if err != nil {
+				a.record("fm3_validate_syx", false, err.Error())
+				return nil, map[string]any{"valid": false, "error": err.Error()}, nil
+			}
+			a.record("fm3_validate_syx", true, in.Path)
+			return nil, map[string]any{"valid": true, "summary": f.Summarize()}, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_backup_preset",
+		Description: "Copy a stored preset to a timestamped .syx in the backup directory (read-only on the device)."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in BackupIn) (*mcp.CallToolResult, map[string]any, error) {
+			s, err := a.use()
+			if err != nil {
+				return nil, nil, err
+			}
+			dir := in.Dir
+			if dir == "" {
+				home, _ := os.UserHomeDir()
+				dir = filepath.Join(home, "fm3-mcp-backups")
+			}
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, nil, err
+			}
+			d, err := s.RequestStoredDump(in.Slot, 3*time.Second)
+			if d == nil || d.Footer.Payload == nil {
+				a.record("fm3_backup_preset", false, fmt.Sprint(err))
+				return nil, map[string]any{"ok": false, "error": fmt.Sprint(err)}, nil
+			}
+			var buf []byte
+			buf = append(buf, sysex.Build(d.Head.Model, d.Head.Fn, d.Head.Payload)...)
+			for _, c := range d.Chunks {
+				buf = append(buf, sysex.Build(c.Model, c.Fn, c.Payload)...)
+			}
+			buf = append(buf, sysex.Build(d.Footer.Model, d.Footer.Fn, d.Footer.Payload)...)
+			path := filepath.Join(dir, fmt.Sprintf("slot%03d-%s.syx", in.Slot, time.Now().Format("20060102-150405")))
+			if err := os.WriteFile(path, buf, 0o644); err != nil {
+				return nil, nil, err
+			}
+			a.record("fm3_backup_preset", true, path)
+			return nil, map[string]any{"ok": true, "path": path, "bytes": len(buf)}, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_prepare_save",
+		Description: "Phase 1 of a guarded save: validates the source .syx, reads the target slot, writes a backup and returns a plan plus confirmation token. Pins both sides by SHA-256. Performs no write."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in PrepareSaveIn) (*mcp.CallToolResult, safety.Plan, error) {
+			plan, err := a.PrepareSave(in)
+			if err != nil {
+				a.record("fm3_prepare_save", false, err.Error())
+				return nil, safety.Plan{}, err
+			}
+			return nil, plan, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_save_preset",
+		Description: "Phase 2 of a guarded save: re-verifies source and target against the plan, sends 0x77/0x78/0x79, STOREs, reads the slot back and reports raw_equal. Success is only claimed from the readback."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in SaveIn) (*mcp.CallToolResult, SaveOut, error) {
+			out, err := a.SavePreset(in.Token)
+			if err != nil {
+				a.record("fm3_save_preset", false, err.Error())
+				return nil, out, err
+			}
+			return nil, out, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_get_operation_history", Description: "Recent tool invocations with outcome."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in Empty) (*mcp.CallToolResult, HistoryOut, error) {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			out := make([]Event, len(a.history))
+			copy(out, a.history)
+			return nil, HistoryOut{Events: out, Count: len(out)}, nil
+		})
+}
+
+func (a *App) status() Status {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st := Status{Connected: a.session != nil, Port: a.Port}
+	port := a.Port
+	if port == "" {
+		port, _ = transport.Detect()
+	}
+	// When this server owns the port, lsof reports our own PID as the holder:
+	// that is not a conflict, and surfacing it as port_busy made every caller
+	// believe the device was taken by FM3-Edit.
+	if a.session != nil {
+		st.SelfHeld = true
+		if a.Port == "" {
+			st.Port = port
+		}
+		return st
+	}
+	if port != "" {
+		busy, holder := transport.IsBusy(port)
+		st.Busy = busy
+		st.BusyHolder = holder
+		if a.Port == "" && !busy {
+			st.Port = port
+		}
+	}
+	return st
+}
+
+func (a *App) deviceInfo() map[string]any {
+	return map[string]any{
+		"device":     "Fractal FM3",
+		"model_byte": "0x11",
+		"transport":  "USB-CDC serial (/dev/tty.usbmodem*)",
+		"firmware":   "13.00 (observed in FM3-Edit; not yet read over serial)",
+		"grid":       map[string]int{"rows": 4, "cols": 12},
+		"scenes":     8,
+		"channels":   []string{"A", "B", "C", "D"},
+		"operations": map[string]string{
+			"sysex_framing":        "hardware_verified",
+			"checksum_xor7":        "hardware_verified",
+			"request_stored_dump":  "hardware_verified",
+			"request_edit_buffer":  "hardware_verified",
+			"write_host_to_device": "hardware_verified (fm3ctl clone: raw_equal after STORE)",
+			"store_fn01_sub26":     "hardware_verified",
+			"set_amp_type_sub09":   "hardware_verified (effect 58, param 6)",
+			"set_continuous_sub52": "hardware_verified (float32 display/10)",
+			"scene_channel_write":  "hardware_verified (fn=0x0C scene, fn=0x0B channel, then STORE)",
+			"cabinet_bank_cab":     "hardware_verified (param 0 = bank, param 4 = cab index, sub 0x09)",
+			"syx_import":           "implemented: fm3_prepare_save + fm3_save_preset, verified by readback on the emulator",
+		},
+	}
+}
+
+func (a *App) diagnostics() map[string]any {
+	st := a.status()
+	port, _ := transport.Detect()
+	out := map[string]any{
+		"status":         st,
+		"detected_port":  port,
+		"planned_port":   a.Port,
+		"tools":          []string{"fm3_connect", "fm3_disconnect", "fm3_get_connection_status", "fm3_get_device_info", "fm3_diagnostics", "fm3_read_stored_preset", "fm3_export_syx", "fm3_validate_syx", "fm3_backup_preset", "fm3_prepare_save", "fm3_save_preset", "fm3_get_operation_history"},
+		"write_enabled":  true,
+		"write_path":     "fm3_prepare_save (plan + backup + SHA-256) -> fm3_save_preset (write + STORE + readback compare)",
+		"version":        Version,
+		"go":             "1.27",
+		"serial_backend": "go.bug.st/serial",
+	}
+	return out
+}
+
+// Version is the build version.
+const Version = "0.2.0"
+
+// Serve runs the stdio MCP server.
+func (a *App) Serve(ctx context.Context) error {
+	srv := mcp.NewServer(&mcp.Implementation{Name: "fm3-edit-mcp", Version: Version}, &mcp.ServerOptions{Logger: a.Log})
+	a.Register(srv)
+	return srv.Run(ctx, &mcp.StdioTransport{})
+}
+
+// MarshalJSONForTest keeps json import used in builds without tools.
+var _ = json.Marshal

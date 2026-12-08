@@ -1,0 +1,208 @@
+// Package emulator provides an in-memory FM3 stand-in for tests: it speaks the
+// same SysEx framing as the device and answers the requests this project uses —
+// fn=0x03 stored dump, fn=0x43 edit buffer, and the host->device preset write
+// stream (0x77 head / 0x78 chunks / 0x79 footer) followed by a STORE.
+//
+// A write is only visible after STORE (fn=0x01, sub=0x26), mirroring the real
+// device: sending frames without a store leaves the stored slots untouched.
+package emulator
+
+import (
+	"sync"
+
+	"github.com/nikolai/fm3-edit-mcp/internal/sysex"
+)
+
+// Link is a transport.Link backed by two pipes.
+type Link struct {
+	mu       sync.Mutex
+	toDevice []byte
+	toHost   []byte
+	closed   bool
+	mute     bool
+	onWrite  func(frame []byte)
+	chunk    int
+
+	// stored holds the .syx bytes of every slot that has been stored.
+	stored map[int][]byte
+	// pending accumulates the current host->device dump until STORE commits it.
+	pending    []byte
+	writing    bool
+	storeCalls int
+	// lastStoreSlot is the slot of the most recent STORE, exposed for assertions.
+	lastStoreSlot int
+}
+
+// NewLink creates a link that answers requests using the default 8-chunk shape.
+func NewLink() *Link {
+	l := &Link{chunk: 3074, stored: map[int][]byte{}, lastStoreSlot: -1}
+	l.onWrite = l.answer
+	return l
+}
+
+// SetChunkLength changes the payload size of emitted 0x78 chunks.
+func (l *Link) SetChunkLength(n int) { l.chunk = n }
+
+// SeedSlot installs a stored preset (full .syx bytes) that fn=0x03 will return.
+func (l *Link) SeedSlot(slot int, syxBytes []byte) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.stored[slot] = append([]byte(nil), syxBytes...)
+}
+
+// Slot returns the stored .syx bytes of a slot, if any.
+func (l *Link) Slot(slot int) ([]byte, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, ok := l.stored[slot]
+	return append([]byte(nil), b...), ok
+}
+
+// StoreCalls reports how many STORE frames the host sent.
+func (l *Link) StoreCalls() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.storeCalls
+}
+
+// LastStoreSlot reports the slot of the last STORE (-1 before any).
+func (l *Link) LastStoreSlot() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastStoreSlot
+}
+
+// Write receives a host frame and triggers a reply.
+func (l *Link) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	cp := append([]byte(nil), p...)
+	closed := l.closed
+	l.mu.Unlock()
+	if closed {
+		return 0, errClosed
+	}
+	l.toDevice = append(l.toDevice, cp...)
+	// Feed complete frames to the handler.
+	for {
+		frames, rest := sysex.SplitStream(l.toDevice)
+		l.toDevice = rest
+		if len(frames) == 0 {
+			break
+		}
+		for _, f := range frames {
+			l.onWrite(f)
+		}
+	}
+	return len(p), nil
+}
+
+// Read drains queued host-bound bytes.
+func (l *Link) Read(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.toHost) == 0 {
+		return 0, nil
+	}
+	n := copy(p, l.toHost)
+	l.toHost = l.toHost[n:]
+	return n, nil
+}
+
+// Close marks the link closed.
+func (l *Link) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closed = true
+	return nil
+}
+
+// Push lets tests inject raw bytes toward the host (unsolicited traffic,
+// late replies, garbage).
+func (l *Link) Push(b []byte) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.toHost = append(l.toHost, b...)
+}
+
+// SetMute makes the emulator stop answering (simulates a silent device).
+func (l *Link) SetMute(m bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.mute = m
+}
+
+func (l *Link) answer(raw []byte) {
+	l.mu.Lock()
+	mute := l.mute
+	l.mu.Unlock()
+	if mute {
+		return
+	}
+	f, err := sysex.Parse(raw)
+	if err != nil {
+		return
+	}
+	switch f.Fn {
+	case 0x03: // stored dump request
+		slot := int(sysex.Decode14(f.Payload[1], f.Payload[0]))
+		if stored, ok := l.stored[slot]; ok && len(stored) > 0 {
+			l.Push(stored)
+			return
+		}
+		reply := make([]byte, 0, 16+8*(l.chunk+11))
+		reply = append(reply, sysex.Build(sysex.ModelFM3, 0x77, []byte{0x03, byte(slot & 0x7F), 0x00, 0x40, 0x00, 0x03})...)
+		for i := 0; i < 8; i++ {
+			body := make([]byte, l.chunk)
+			for j := range body {
+				body[j] = byte((i*31 + j) & 0x7F)
+			}
+			reply = append(reply, sysex.Build(sysex.ModelFM3, 0x78, body)...)
+		}
+		reply = append(reply, sysex.Build(sysex.ModelFM3, 0x79, []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00})...)
+		l.Push(reply)
+	case 0x43: // edit buffer request
+		reply := sysex.Build(sysex.ModelFM3, 0x51, []byte{0x00, 0x40, 0x00})
+		for i := 0; i < 3; i++ {
+			body := make([]byte, 64)
+			reply = append(reply, sysex.Build(sysex.ModelFM3, 0x52, body)...)
+		}
+		l.Push(reply)
+	case 0x77: // start of a host->device dump
+		l.mu.Lock()
+		l.pending = raw
+		l.writing = true
+		l.mu.Unlock()
+	case 0x78: // dump body chunk
+		l.mu.Lock()
+		if l.writing {
+			l.pending = append(l.pending, raw...)
+		}
+		l.mu.Unlock()
+	case 0x79: // dump footer
+		l.mu.Lock()
+		if l.writing {
+			l.pending = append(l.pending, raw...)
+		}
+		l.writing = false
+		l.mu.Unlock()
+	case 0x01: // function command; only STORE (sub=0x26) commits a dump
+		if len(f.Payload) < 8 || f.Payload[0] != 0x26 {
+			return
+		}
+		slot := int(f.Payload[6]) | int(f.Payload[7])<<7
+		l.mu.Lock()
+		l.storeCalls++
+		l.lastStoreSlot = slot
+		if len(l.pending) > 0 {
+			l.stored[slot] = append([]byte(nil), l.pending...)
+			l.pending = nil
+		}
+		l.mu.Unlock()
+	}
+}
+
+type closedErr struct{}
+
+func (closedErr) Error() string { return "emulator: link closed" }
+
+var errClosed error = closedErr{}
