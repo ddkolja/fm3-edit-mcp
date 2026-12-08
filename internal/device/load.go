@@ -63,7 +63,9 @@ func (o LoadOptions) withDefaults() LoadOptions {
 	return o
 }
 
-// LoadResult describes what actually happened on the wire.
+// LoadResult describes what actually happened on the wire. The four *Ms fields
+// are the measured cost of each phase, so a slow load can be attributed to the
+// header probe, the per-frame ack waits, the chunk pacing or the settle sleep.
 type LoadResult struct {
 	Frames  int           `json:"frames"`
 	Mode    string        `json:"mode"`
@@ -71,6 +73,14 @@ type LoadResult struct {
 	Paced   bool          `json:"paced"`
 	Refusal string        `json:"refusal,omitempty"`
 	Elapsed time.Duration `json:"-"`
+	// ProbeMs is the header ack round-trip (waitAck for fn 0x77).
+	ProbeMs int64 `json:"probe_ms"`
+	// AckMs is the summed wait for the acks of frames 2..N.
+	AckMs int64 `json:"ack_ms"`
+	// PacingMs is the summed ChunkGap sleep inside send.
+	PacingMs int64 `json:"pacing_ms"`
+	// SettleMs is the final settle sleep before the result is reported.
+	SettleMs int64 `json:"settle_ms"`
 }
 
 // ErrFrameRefused means the unit answered a dump frame with a non-zero result.
@@ -91,6 +101,7 @@ func (s *Session) LoadEditBuffer(frames [][]byte, opts LoadOptions) (LoadResult,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	var pacing time.Duration
 	send := func(frame []byte) error {
 		slice := 0
 		for i := 0; i < len(frame); i += opts.ChunkBytes {
@@ -103,7 +114,9 @@ func (s *Session) LoadEditBuffer(frames [][]byte, opts LoadOptions) (LoadResult,
 			}
 			slice++
 			if end < len(frame) && slice%opts.BurstSlices == 0 {
+				gapStart := time.Now()
 				time.Sleep(opts.ChunkGap)
+				pacing += time.Since(gapStart)
 			}
 		}
 		return nil
@@ -141,25 +154,35 @@ func (s *Session) LoadEditBuffer(frames [][]byte, opts LoadOptions) (LoadResult,
 	if err := send(frames[0]); err != nil {
 		return res, fmt.Errorf("header write: %w", err)
 	}
+	probeStart := time.Now()
 	acked, refusal, answered := waitAck(0x77, opts.HeaderProbe)
+	res.ProbeMs = time.Since(probeStart).Milliseconds()
 	if answered && !acked {
 		res.Refusal = refusal
+		res.PacingMs = pacing.Milliseconds()
 		res.Elapsed = time.Since(started)
 		return res, fmt.Errorf("%w: header %s", ErrFrameRefused, refusal)
 	}
 	if !answered || opts.ProbeAcksOnly {
 		res.Mode = LoadModeUnacked
 	}
+	var ackWait time.Duration
 	for i := 1; i < len(frames); i++ {
 		fn := frames[i][5]
 		if err := send(frames[i]); err != nil {
+			res.PacingMs = pacing.Milliseconds()
+			res.AckMs = ackWait.Milliseconds()
 			res.Elapsed = time.Since(started)
 			return res, fmt.Errorf("frame %d write: %w", i, err)
 		}
 		if res.Mode == LoadModeAcked {
+			ackStart := time.Now()
 			ok, why, seen := waitAck(fn, opts.AckTimeout)
+			ackWait += time.Since(ackStart)
 			if seen && !ok {
 				res.Refusal = why
+				res.PacingMs = pacing.Milliseconds()
+				res.AckMs = ackWait.Milliseconds()
 				res.Elapsed = time.Since(started)
 				return res, fmt.Errorf("%w: frame %d %s", ErrFrameRefused, i, why)
 			}
@@ -173,7 +196,11 @@ func (s *Session) LoadEditBuffer(frames [][]byte, opts LoadOptions) (LoadResult,
 		time.Sleep(opts.UnackedGap)
 	}
 	res.Acked = res.Mode == LoadModeAcked
+	settleStart := time.Now()
 	time.Sleep(opts.Settle)
+	res.SettleMs = time.Since(settleStart).Milliseconds()
+	res.PacingMs = pacing.Milliseconds()
+	res.AckMs = ackWait.Milliseconds()
 	res.Elapsed = time.Since(started)
 	return res, nil
 }
