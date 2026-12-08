@@ -6,6 +6,7 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,14 +14,17 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/nikolai/fm3-edit-mcp/internal/body"
 	"github.com/nikolai/fm3-edit-mcp/internal/device"
 	"github.com/nikolai/fm3-edit-mcp/internal/patch"
 	"github.com/nikolai/fm3-edit-mcp/internal/preset"
+	"github.com/nikolai/fm3-edit-mcp/internal/recipe"
 	"github.com/nikolai/fm3-edit-mcp/internal/safety"
 	"github.com/nikolai/fm3-edit-mcp/internal/sysex"
 	"github.com/nikolai/fm3-edit-mcp/internal/transport"
@@ -343,6 +347,18 @@ func (a *App) Register(s *mcp.Server) {
 			return nil, out, nil
 		})
 
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_apply_recipe",
+		Description: "Apply a declarative recipe to a stored slot and return the diff (name_before, name_after, changed_fields). Dry run by default: nothing is written. With dry_run=false the result goes through the guarded save path (backup + SHA-256 pins + STORE + readback), never a bare STORE."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in ApplyRecipeIn) (*mcp.CallToolResult, ApplyRecipeOut, error) {
+			out, err := a.ApplyRecipe(in)
+			if err != nil {
+				a.record("fm3_apply_recipe", false, err.Error())
+				return nil, out, err
+			}
+			a.record("fm3_apply_recipe", true, fmt.Sprintf("slot=%d dry_run=%t changed=%d status=%s", in.Slot, out.DryRun, len(out.ChangedFields), out.Status))
+			return nil, out, nil
+		})
+
 	mcp.AddTool(s, &mcp.Tool{Name: "fm3_get_operation_history", Description: "Recent tool invocations with outcome."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in Empty) (*mcp.CallToolResult, HistoryOut, error) {
 			a.mu.Lock()
@@ -351,6 +367,279 @@ func (a *App) Register(s *mcp.Server) {
 			copy(out, a.history)
 			return nil, HistoryOut{Events: out, Count: len(out)}, nil
 		})
+}
+
+// ── fm3_apply_recipe ───────────────────────────────────────────────────────
+//
+// ApplyRecipe computes a preset change without touching the device state: the
+// slot is read, the recipe is applied to a copy of its raw_patch and the result
+// is diffed against what the device holds. The diff vocabulary is fixed and
+// sorted, so two runs over the same input always produce the same list:
+//
+//	name                          preset name
+//	amp.channel<N>.type           amp block, channel 0..3, catalog type name
+//	amp.channel<N>.<knob>         drive | bass | mid | treble | presence | master
+//	params[<Block>:<index>]       one parameter word of a block channel
+//	scene[<n>].channel[<Block>]   scene channel assignment (A..D)
+//	scene[<n>].bypass[<Block>]    scene bypass flag (true/false)
+
+// ApplyRecipeIn is the fm3_apply_recipe request.
+//
+// DryRun is a pointer so an omitted field can never be read as "write": the
+// default is a dry run.
+type ApplyRecipeIn struct {
+	Slot   int           `json:"slot" jsonschema:"stored preset slot 0..511 the recipe is applied to"`
+	Recipe recipe.Recipe `json:"recipe" jsonschema:"declarative preset change (name, amp, params, scenes)"`
+	DryRun *bool         `json:"dry_run,omitempty" jsonschema:"default true: compute the diff only, nothing is written"`
+	Dir    string        `json:"dir,omitempty" jsonschema:"backup directory for a real run; default ~/fm3-mcp-backups"`
+}
+
+// FieldChange is one entry of the recipe diff.
+type FieldChange struct {
+	Field  string `json:"field"`
+	Before string `json:"before"`
+	After  string `json:"after"`
+}
+
+// ApplyRecipeOut is the fm3_apply_recipe result.
+type ApplyRecipeOut struct {
+	Status        string        `json:"status"`
+	Slot          int           `json:"slot"`
+	DryRun        bool          `json:"dry_run"`
+	NameBefore    string        `json:"name_before"`
+	NameAfter     string        `json:"name_after"`
+	ChangedFields []string      `json:"changed_fields"`
+	Changes       []FieldChange `json:"changes,omitempty"`
+	Save          *SaveOut      `json:"save,omitempty"`
+	Note          string        `json:"note,omitempty"`
+}
+
+// ApplyRecipe reads the slot, applies the recipe offline and reports the diff.
+// A bad recipe or an unknown amp type fails with the recipe's own error text
+// (validation message, UNKNOWN_TYPE) before anything is written.
+func (a *App) ApplyRecipe(in ApplyRecipeIn) (ApplyRecipeOut, error) {
+	dry := true
+	if in.DryRun != nil {
+		dry = *in.DryRun
+	}
+	out := ApplyRecipeOut{Slot: in.Slot, DryRun: dry, ChangedFields: []string{}}
+	if in.Slot < 0 || in.Slot > 511 {
+		return out, errors.New("slot out of range 0..511")
+	}
+	// The recipe arrives as a typed value, which skips the format's validation;
+	// re-parse it so a bad recipe fails with the same text the CLI reports
+	// (channel 0..3, scene 0..7, values 0..10).
+	rawRecipe, err := json.Marshal(in.Recipe)
+	if err != nil {
+		return out, fmt.Errorf("recipe: %w", err)
+	}
+	rec, err := recipe.Parse(bytes.NewReader(rawRecipe))
+	if err != nil {
+		return out, fmt.Errorf("recipe: %w", err)
+	}
+	s, err := a.use()
+	if err != nil {
+		return out, err
+	}
+	before, nameBefore, err := a.slotRaw(s, in.Slot)
+	if err != nil {
+		return out, fmt.Errorf("cannot read slot %d: %w", in.Slot, err)
+	}
+	if before.Empty {
+		return out, fmt.Errorf("EMPTY_PATCH: slot %d carries no preset body", in.Slot)
+	}
+	// Apply on a copy: recipe.Apply never modifies the buffer it is given.
+	afterRaw, err := recipe.Apply(before.RawPatch, rec)
+	if err != nil {
+		return out, err
+	}
+	nameAfter, afterBody, err := framedBody(afterRaw, in.Slot)
+	if err != nil {
+		return out, err
+	}
+	out.NameBefore = nameBefore
+	out.NameAfter = nameAfter
+	out.Changes = diffRecipe(before.Body, afterBody, rec, nameBefore, nameAfter)
+	for _, c := range out.Changes {
+		out.ChangedFields = append(out.ChangedFields, c.Field)
+	}
+	if dry {
+		out.Status = "dry_run"
+		out.Note = "nothing was written: dry_run is the default and this call only computed the diff"
+		return out, nil
+	}
+	// Real run: never a bare STORE. The applied image is handed to the guarded
+	// save path, which backs the slot up, pins both sides by SHA-256 and only
+	// claims success from the readback.
+	res, err := a.writeRecipe(in.Slot, afterRaw, in.Dir)
+	if err != nil {
+		out.Status = "write_failed"
+		out.Note = err.Error()
+		return out, err
+	}
+	out.Save = &res
+	out.Status = res.Status
+	if !res.OK {
+		out.Note = "the dump was sent but the readback did not confirm it"
+	}
+	return out, nil
+}
+
+// writeRecipe saves an applied raw_patch through the guarded save machinery:
+// the image is framed into a .syx in a temp directory, then PrepareSave (backup
+// + SHA-256 pins) and SavePreset (STORE + readback) run unchanged.
+func (a *App) writeRecipe(slot int, rawPatch []byte, dir string) (SaveOut, error) {
+	dump, err := patch.BuildDump(rawPatch, slot)
+	if err != nil {
+		return SaveOut{}, err
+	}
+	tmp, err := os.MkdirTemp("", "fm3-recipe-")
+	if err != nil {
+		return SaveOut{}, err
+	}
+	defer os.RemoveAll(tmp)
+	src := filepath.Join(tmp, fmt.Sprintf("slot%03d-recipe.syx", slot))
+	if err := os.WriteFile(src, dump, 0o644); err != nil {
+		return SaveOut{}, err
+	}
+	plan, err := a.PrepareSave(PrepareSaveIn{TargetSlot: slot, Source: src, Dir: dir})
+	if err != nil {
+		return SaveOut{}, fmt.Errorf("prepare: %w", err)
+	}
+	return a.SavePreset(plan.Token)
+}
+
+// framedBody re-frames an applied raw_patch into a .syx dump and decodes it the
+// way the device reader does, returning the preset name and the body. This also
+// proves the applied image still forms a legal 8-chunk preset.
+func framedBody(rawPatch []byte, slot int) (string, []byte, error) {
+	dump, err := patch.BuildDump(rawPatch, slot)
+	if err != nil {
+		return "", nil, err
+	}
+	f, err := preset.ParseBytes("applied", dump)
+	if err != nil {
+		return "", nil, fmt.Errorf("applied preset does not frame: %w", err)
+	}
+	if len(f.Chunks) == 0 {
+		return "", nil, errors.New("applied preset carries no chunks")
+	}
+	name, _ := patch.PresetName(f.Chunks[0].Payload)
+	payloads := make([][]byte, 0, len(f.Chunks))
+	for _, c := range f.Chunks {
+		payloads = append(payloads, c.Payload)
+	}
+	dec, err := patch.DecodeRawPatch(payloads)
+	if err != nil {
+		return "", nil, err
+	}
+	return name, dec.Body, nil
+}
+
+// diffRecipe reports the recipe's fields whose before and after values differ.
+// Only fields the recipe addressed are inspected, so the list is a description
+// of the request, not of every byte that moved in the image.
+func diffRecipe(before, after []byte, rec recipe.Recipe, nameBefore, nameAfter string) []FieldChange {
+	var out []FieldChange
+	add := func(field, b, a string) {
+		if b == a {
+			return
+		}
+		out = append(out, FieldChange{Field: field, Before: b, After: a})
+	}
+	add("name", nameBefore, nameAfter)
+	bBody, aBody := body.Decode(before), body.Decode(after)
+	if rec.Amp != nil {
+		ch := rec.Amp.Channel
+		b, _ := ampChannel(bBody, ch)
+		a, _ := ampChannel(aBody, ch)
+		pre := fmt.Sprintf("amp.channel%d.", ch)
+		add(pre+"type", b.Type, a.Type)
+		add(pre+"drive", knob(b.Drive), knob(a.Drive))
+		add(pre+"bass", knob(b.Bass), knob(a.Bass))
+		add(pre+"mid", knob(b.Mid), knob(a.Mid))
+		add(pre+"treble", knob(b.Treble), knob(a.Treble))
+		add(pre+"presence", knob(b.Presence), knob(a.Presence))
+		add(pre+"master", knob(b.Master), knob(a.Master))
+	}
+	for _, p := range rec.Params {
+		bv, okB := blockParam(before, bBody, p.Block, p.Channel, p.Index)
+		av, okA := blockParam(after, aBody, p.Block, p.Channel, p.Index)
+		if !okB || !okA {
+			continue
+		}
+		add(fmt.Sprintf("params[%s:%d]", p.Block, p.Index), knob(bv), knob(av))
+	}
+	for _, s := range rec.Scenes {
+		for block := range s.Channels {
+			add(fmt.Sprintf("scene[%d].channel[%s]", s.Scene, block),
+				sceneChannel(bBody, block, s.Scene), sceneChannel(aBody, block, s.Scene))
+		}
+		for block := range s.Bypass {
+			add(fmt.Sprintf("scene[%d].bypass[%s]", s.Scene, block),
+				sceneBypass(bBody, block, s.Scene), sceneBypass(aBody, block, s.Scene))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Field < out[j].Field })
+	return out
+}
+
+// knob renders a 0..10 display value at the resolution the device shows.
+func knob(v float64) string { return fmt.Sprintf("%.2f", v) }
+
+func findBlock(b body.Body, name string) (body.Block, bool) {
+	for _, blk := range b.Blocks {
+		if blk.Block == name {
+			return blk, true
+		}
+	}
+	return body.Block{}, false
+}
+
+func ampChannel(b body.Body, ch int) (body.ChannelData, bool) {
+	if ch < 0 || ch > 3 {
+		return body.ChannelData{}, false
+	}
+	blk, ok := findBlock(b, "Amp")
+	if !ok {
+		return body.ChannelData{}, false
+	}
+	c, ok := blk.Channels[string("ABCD"[ch])]
+	return c, ok
+}
+
+// blockParam reads one parameter word of a block channel straight from the
+// decompressed body, using the same offset arithmetic as body.ApplyParams.
+func blockParam(bodyBytes []byte, b body.Body, name string, ch, index int) (float64, bool) {
+	blk, ok := findBlock(b, name)
+	if !ok || ch < 0 || ch > 3 || index < 0 {
+		return 0, false
+	}
+	off := blk.ParamsOffset + ch*blk.Cols*2 + index*2
+	if off < 0 || off+1 >= len(bodyBytes) {
+		return 0, false
+	}
+	v := int(bodyBytes[off]) | int(bodyBytes[off+1])<<8
+	return float64(v) / 65535.0 * 10.0, true
+}
+
+func sceneChannel(b body.Body, name string, scene int) string {
+	blk, ok := findBlock(b, name)
+	if !ok || scene < 0 || scene >= len(blk.SceneChannels) {
+		return ""
+	}
+	return blk.SceneChannels[scene]
+}
+
+func sceneBypass(b body.Body, name string, scene int) string {
+	blk, ok := findBlock(b, name)
+	if !ok || scene < 0 || scene >= len(blk.SceneBypass) {
+		return ""
+	}
+	if blk.SceneBypass[scene] {
+		return "true"
+	}
+	return "false"
 }
 
 func (a *App) status() Status {
@@ -414,7 +703,7 @@ func (a *App) diagnostics() map[string]any {
 		"status":         st,
 		"detected_port":  port,
 		"planned_port":   a.Port,
-		"tools":          []string{"fm3_connect", "fm3_disconnect", "fm3_get_connection_status", "fm3_get_device_info", "fm3_diagnostics", "fm3_read_stored_preset", "fm3_export_syx", "fm3_validate_syx", "fm3_backup_preset", "fm3_prepare_save", "fm3_save_preset", "fm3_get_operation_history"},
+		"tools":          []string{"fm3_connect", "fm3_disconnect", "fm3_get_connection_status", "fm3_get_device_info", "fm3_diagnostics", "fm3_read_stored_preset", "fm3_export_syx", "fm3_validate_syx", "fm3_backup_preset", "fm3_prepare_save", "fm3_save_preset", "fm3_apply_recipe", "fm3_get_operation_history"},
 		"write_enabled":  true,
 		"write_path":     "fm3_prepare_save (plan + backup + SHA-256) -> fm3_save_preset (write + STORE + readback compare)",
 		"version":        Version,
