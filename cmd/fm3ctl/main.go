@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"strings"
 	"time"
 
 	bodypkg "github.com/nikolai/fm3-edit-mcp/internal/body"
@@ -89,15 +90,15 @@ func main() {
 			usage()
 			os.Exit(2)
 		}
-		path := os.Args[2]
+		path, slotArg, timings := parseWriteArgs(os.Args[2:])
 		pf, err := preset.Parse(path)
 		if err != nil {
 			fail(err)
 		}
 		slot := int(pf.Head.Payload[0])<<7 | int(pf.Head.Payload[1])
-		if len(os.Args) > 3 {
+		if slotArg != "" {
 			slot = 0
-			fmt.Sscanf(os.Args[3], "%d", &slot)
+			fmt.Sscanf(slotArg, "%d", &slot)
 		}
 		s := connect(log)
 		defer s.Close()
@@ -113,6 +114,12 @@ func main() {
 		}
 		loadRes, err := s.LoadEditBuffer(device.SplitFrames(dump), device.LoadOptions{})
 		res := cmap{"slot": slot, "load_mode": loadRes.Mode, "load_acked": loadRes.Acked}
+		if timings {
+			res["load_probe_ms"] = loadRes.ProbeMs
+			res["load_ack_ms"] = loadRes.AckMs
+			res["load_pacing_ms"] = loadRes.PacingMs
+			res["load_settle_ms"] = loadRes.SettleMs
+		}
 		if err != nil {
 			res["error"] = err.Error()
 			out(res)
@@ -133,12 +140,17 @@ func main() {
 		}
 		res["buffer_changed"] = true
 		storePayload := []byte{0x26, 0, 0, 0, 0, 0, byte(slot & 0x7F), byte((slot >> 7) & 0x7F), 0, 0, 0, 0, 0, 0, 0}
+		storeStart := time.Now()
 		if err := s.Send(0x01, storePayload); err != nil {
 			fail(err)
 		}
 		res["store_sent"] = true
 		time.Sleep(900 * time.Millisecond)
+		if timings {
+			res["store_ms"] = time.Since(storeStart).Milliseconds()
+		}
 
+		readbackStart := time.Now()
 		d, err := s.RequestStoredDump(slot, 3*time.Second)
 		if err != nil || d == nil || d.Footer.Payload == nil {
 			res["read_back"] = false
@@ -163,10 +175,15 @@ func main() {
 			os.Exit(1)
 		}
 		res["name"] = func() string { n, _ := patchpkg.PresetName(d.Chunks[0].Payload); return n }()
+		if timings {
+			res["readback_ms"] = time.Since(readbackStart).Milliseconds()
+		}
 		res["crc_valid"] = gotPatch.CRCValid
 		res["body_equal"] = string(wantPatch.Body) == string(gotPatch.Body)
 		res["raw_equal"] = string(wantPatch.RawPatch) == string(gotPatch.RawPatch)
 		out(res)
+	case "bench":
+		cmdBench(os.Args[2:])
 	case "backup":
 		cmdBackup(os.Args[2:])
 	case "restore":
@@ -689,6 +706,27 @@ func fail(err error) {
 	os.Exit(1)
 }
 
+// parseWriteArgs разбирает `write FILE [SLOT] [--timings]`. Файл — первый
+// аргумент, слот — первый позиционный после него; флаги распознаются отдельно,
+// иначе SLOT нельзя было бы опустить.
+func parseWriteArgs(args []string) (path, slotArg string, timings bool) {
+	if len(args) == 0 {
+		return "", "", false
+	}
+	path = args[0]
+	for _, a := range args[1:] {
+		switch {
+		case a == "--timings":
+			timings = true
+		case strings.HasPrefix(a, "--"):
+			continue // неизвестный флаг — не слот
+		case slotArg == "":
+			slotArg = a
+		}
+	}
+	return path, slotArg, timings
+}
+
 func usage() {
 	fmt.Fprintln(os.Stderr, `fm3ctl <command>
 
@@ -702,7 +740,9 @@ func usage() {
   probe / listen            сырые пробы и приём кадров
 
 Запись (подтверждено на FM3 fw 13.00):
-  write FILE [SLOT]         загрузить пресет в буфер (7F 7F), STORE, readback
+  write FILE [SLOT] [--timings]
+                            загрузить пресет в буфер (7F 7F), STORE, readback;
+                            --timings печатает *_ms по каждой стадии
   clone SRC DST             копировать пресет из файла в слот (старый путь)
   switch SLOT               переключить пресет (fn=0x01 sub=0x27)
   store SLOT                сохранить буфер в слот (fn=0x01 sub=0x26)
@@ -715,6 +755,7 @@ func usage() {
   restore DIR [--slots A-B] [--apply]
                             восстановить из бэкапа (по умолчанию dry-run)
   push FILE                 отправить дамп без STORE (диагностика)
+  bench pacing              замер пейсинга загрузки буфера (5 кандидатов × 3 прогона)
   trysubs EID PARAM VALUE   перебор sub-action (диагностика)
   buildmop ...              сборка пресета (исследовательское)`)
 }
