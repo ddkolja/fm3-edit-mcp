@@ -3,6 +3,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -76,6 +78,16 @@ func main() {
 		s := connect(log)
 		defer s.Close()
 		d, err := s.RequestStoredDump(slot, 3*time.Second)
+		retried := false
+		if (d == nil || d.Footer.Payload == nil) && errors.Is(err, device.ErrIncompleteDump) {
+			// The unit answers 0x03 with a short 0x77/0x78/0x79 chain for up
+			// to ~2.5 s after a load/STORE. One retry after a short pause is
+			// enough for a dump taken right after a write; a second failure is
+			// reported as before.
+			time.Sleep(300 * time.Millisecond)
+			d, err = s.RequestStoredDump(slot, 3*time.Second)
+			retried = true
+		}
 		if d == nil || d.Footer.Payload == nil {
 			fail(fmt.Errorf("no complete dump: %v", err))
 		}
@@ -88,7 +100,7 @@ func main() {
 		if err := os.WriteFile(path, buf, 0o644); err != nil {
 			fail(err)
 		}
-		out(cmap{"slot": slot, "path": path, "bytes": len(buf), "chunks": len(d.Chunks)})
+		out(cmap{"slot": slot, "path": path, "bytes": len(buf), "chunks": len(d.Chunks), "retried": retried})
 	case "write":
 		// fm3ctl write FILE [SLOT] — загрузить пресет в edit buffer (7F 7F),
 		// сохранить в слот и проверить readback'ом. Без SLOT берётся слот из head файла.
@@ -97,6 +109,7 @@ func main() {
 			os.Exit(2)
 		}
 		path, slotArg, timings := parseWriteArgs(os.Args[2:])
+		tw := newWriteClock(timings)
 		pf, err := preset.Parse(path)
 		if err != nil {
 			fail(err)
@@ -106,8 +119,6 @@ func main() {
 			slot = 0
 			fmt.Sscanf(slotArg, "%d", &slot)
 		}
-		s := connect(log)
-		defer s.Close()
 
 		// Единственный работающий путь записи: адрес 7F 7F и кадры из дампа как есть.
 		dump, err := patchpkg.RetargetDumpToEditBuffer(pf.Bytes())
@@ -115,8 +126,13 @@ func main() {
 			fail(err)
 		}
 		wantRaw := wantPatchOf(pf).RawPatch
+		tw.phase("prep")
+		s := connect(log)
+		defer s.Close()
+		tw.phase("connect")
 		res := cmap{"slot": slot}
-		writeSlot(s, slot, dump, wantRaw, chunkPayloads(pf), timings, false, res)
+		writeSlot(s, slot, dump, wantRaw, chunkPayloads(pf), tw, false, res)
+		tw.total(res)
 		out(res)
 	case "create":
 		// fm3ctl create --from SLOT | --file F --recipe R.json --to SLOT [--apply]
@@ -712,70 +728,64 @@ func main() {
 // come back from a slot. The expected bytes then come from the device's own
 // edit buffer after the load, and the offline image is compared by body
 // (body_equal) instead of by container bytes.
-func writeSlot(s *device.Session, slot int, dump, wantRaw []byte, wantChunks [][]byte, timings, canonical bool, res cmap) {
-	// Если в буфере уже лежит ровно этот пресет ("скопировать текущий звук в
-	// другой слот"), загрузка — чистый убыток: ~1.2 s кадров, после которых
-	// STORE всё равно сохраняет буфер. Дамп не отправляем вовсе. Нечитаемый
-	// буфер (пустой прибор, мусорный ответ) не пропускает загрузку.
-	bufRaw, bufErr := s.EditBufferRaw()
-	bufChanged := false
-	if bufErr == nil && string(bufRaw) == string(wantRaw) {
-		res["load_mode"] = "skipped_identical"
-		res["load_acked"] = false
-		res["note"] = "буфер уже содержал этот пресет; загрузка пропущена"
+func writeSlot(s *device.Session, slot int, dump, wantRaw []byte, wantChunks [][]byte, tw *writeClock, canonical bool, res cmap) {
+	// Чтение 0x3FFF (fn=0x03) — единственный способ увидеть рабочий буфер, но
+	// сразу после STORE прибор отдаёт его усечённой цепочкой ~2 s. Раньше его
+	// читали ДВАЖДЫ до загрузки (EditBufferRaw + EditBufferHash) только чтобы
+	// решить, пропускать ли загрузку; теперь загрузка (~0.25 s) дешевле этого
+	// чтения, и проверка перенесена туда, где она сильнее: буфер опрашивается
+	// до STORE и должен содержать сам пресет (UPLOAD_INERT).
+	if tw.timings() {
+		// Нет отдельного чтения буфера до загрузки: буфер читается один раз
+		// после неё, это время входит в waitbuf_ms.
+		res["bufprobe_ms"] = int64(0)
+	}
+	loadRes, err := s.LoadEditBuffer(device.SplitFrames(dump), device.LoadOptions{})
+	res["load_mode"] = loadRes.Mode
+	res["load_acked"] = loadRes.Acked
+	if tw.timings() {
+		res["load_probe_ms"] = loadRes.ProbeMs
+		res["load_ack_ms"] = loadRes.AckMs
+		res["load_pacing_ms"] = loadRes.PacingMs
+		res["load_settle_ms"] = loadRes.SettleMs
+		res["load_ms"] = loadRes.Elapsed.Milliseconds()
+	}
+	tw.phase("load")
+	if err != nil {
+		res["error"] = err.Error()
+		out(res)
+		os.Exit(1)
+	}
+	if canonical {
+		// The buffer now holds the loaded image in the device's own encoding;
+		// those are the only bytes STORE can hand back. The offline image is
+		// never byte-identical, so wait until two reads agree on what landed.
+		cur, reads, perr := waitBufStable(s, bufPollAttempts, bufProbeTimeout)
+		tw.phase("waitbuf")
+		if perr != nil {
+			fail(fmt.Errorf("read edit buffer after load: %w", perr))
+		}
+		wantRaw = cur.raw
+		res["verify_source"] = "edit_buffer"
+		if tw.timings() {
+			res["waitbuf_reads"] = reads
+		}
 	} else {
-		bufBefore, err := s.EditBufferHash()
-		if err != nil {
-			fail(err)
+		matched, reads, merr := waitBufMatch(s, wantRaw, bufPollAttempts, bufPollTimeout)
+		tw.phase("waitbuf")
+		if tw.timings() {
+			res["waitbuf_reads"] = reads
+			if merr != nil {
+				res["waitbuf_error"] = merr.Error()
+			}
 		}
-		loadRes, err := s.LoadEditBuffer(device.SplitFrames(dump), device.LoadOptions{})
-		res["load_mode"] = loadRes.Mode
-		res["load_acked"] = loadRes.Acked
-		if timings {
-			res["load_probe_ms"] = loadRes.ProbeMs
-			res["load_ack_ms"] = loadRes.AckMs
-			res["load_pacing_ms"] = loadRes.PacingMs
-			res["load_settle_ms"] = loadRes.SettleMs
-		}
-		if err != nil {
-			res["error"] = err.Error()
+		if merr != nil || !matched {
+			res["error"] = "UPLOAD_INERT: буфер не изменился, STORE не отправлен"
 			out(res)
 			os.Exit(1)
 		}
-		changed, err := s.WaitEditBufferChange(bufBefore, 2*time.Second)
-		if err != nil {
-			fail(err)
-		}
-		bufChanged = changed
-		if !changed && !canonical {
-			cur, rawErr := s.EditBufferRaw()
-			if rawErr != nil || string(cur) != string(wantRaw) {
-				res["error"] = "UPLOAD_INERT: буфер не изменился, STORE не отправлен"
-				out(res)
-				os.Exit(1)
-			}
-			res["note"] = "буфер уже содержал этот пресет"
-		}
 	}
 	res["buffer_changed"] = true
-	if canonical {
-		// The buffer now holds the loaded image in the device's own encoding;
-		// those are the only bytes STORE can hand back.
-		cur, err := s.EditBufferRaw()
-		if err != nil {
-			fail(fmt.Errorf("read edit buffer after load: %w", err))
-		}
-		wantRaw = cur
-		res["verify_source"] = "edit_buffer"
-		if !bufChanged {
-			// The unit re-encodes on load, so an acked load of an image the
-			// buffer already held is a byte-level no-op here. STORE still
-			// writes the buffer; the readback name check below catches a load
-			// that was silently dropped.
-			res["note"] = "буфер уже содержал это изображение (в кодировке прибора); загрузка не изменила байты"
-			res["buffer_changed"] = false
-		}
-	}
 	storePayload := []byte{0x26, 0, 0, 0, 0, 0, byte(slot & 0x7F), byte((slot >> 7) & 0x7F), 0, 0, 0, 0, 0, 0, 0}
 	storeStart := time.Now()
 	if err := s.Send(0x01, storePayload); err != nil {
@@ -787,7 +797,7 @@ func writeSlot(s *device.Session, slot int, dump, wantRaw []byte, wantChunks [][
 	// flash, so the poll window must cover that; a 1.5 s cap timed out.
 	const storePollTimeout = 3 * time.Second
 	stored, err := backuppkg.WaitStoredMatch(s, slot, wantRaw, storePollTimeout)
-	if timings {
+	if tw.timings() {
 		res["store_ms"] = time.Since(storeStart).Milliseconds()
 	}
 	if err != nil {
@@ -822,7 +832,7 @@ func writeSlot(s *device.Session, slot int, dump, wantRaw []byte, wantChunks [][
 		os.Exit(1)
 	}
 	res["name"] = func() string { n, _ := patchpkg.PresetName(d.Chunks[0].Payload); return n }()
-	if timings {
+	if tw.timings() {
 		res["readback_ms"] = time.Since(readbackStart).Milliseconds()
 	}
 	res["crc_valid"] = gotPatch.CRCValid
@@ -834,6 +844,173 @@ func writeSlot(s *device.Session, slot int, dump, wantRaw []byte, wantChunks [][
 	} else {
 		res["raw_equal"] = string(wantPatch.RawPatch) == string(gotPatch.RawPatch)
 	}
+}
+
+// ---- per-phase timings and edit-buffer probes ------------------------------
+
+const (
+	// A complete edit-buffer read (fn=0x03 at 0x3FFF) takes ~55 ms once the
+	// unit answers. Right after a STORE it streams a truncated chain over ~2 s;
+	// that read must be consumed to its footer, because abandoning it leaves
+	// frames in flight that corrupt the next exchange (measured: un-acked
+	// loads and DEVICE_NO_DUMP on every following command).
+	bufProbeTimeout = 4 * time.Second
+	bufProbeGap     = 150 * time.Millisecond
+
+	// The post-load poll waits for the buffer to hold the preset; it normally
+	// lands within ~1 s. Three reads of at most 1.5 s bound a silent unit at
+	// ~4.5 s instead of the old 4 s-per-read loop that could reach minutes.
+	bufPollTimeout  = 1500 * time.Millisecond
+	bufPollAttempts = 3
+)
+
+// writeClock stamps sequential phases of one `write` into res. A nil or
+// disabled clock is a no-op, so `create --apply` shares the code path.
+type writeClock struct {
+	enabled bool
+	t0      time.Time
+	mark    time.Time
+	accum   map[string]int64
+}
+
+func newWriteClock(enabled bool) *writeClock {
+	if !enabled {
+		return &writeClock{}
+	}
+	now := time.Now()
+	return &writeClock{enabled: true, t0: now, mark: now, accum: map[string]int64{}}
+}
+
+func (c *writeClock) timings() bool { return c != nil && c.enabled }
+
+// phase records the time since the previous mark under key+"_ms" and moves it.
+func (c *writeClock) phase(key string) {
+	if !c.timings() {
+		return
+	}
+	now := time.Now()
+	c.accum[key] = now.Sub(c.mark).Milliseconds()
+	c.mark = now
+}
+
+// total adds the wall clock and how much of it the printed phases cover.
+func (c *writeClock) total(res cmap) {
+	if !c.timings() {
+		return
+	}
+	elapsed := time.Since(c.t0)
+	var sum int64
+	for _, k := range []string{"prep", "connect", "bufprobe", "load", "waitbuf"} {
+		if v, ok := c.accum[k]; ok {
+			res[k+"_ms"] = v
+			sum += v
+		}
+	}
+	for _, k := range []string{"store_ms", "readback_ms"} {
+		if v, ok := res[k].(int64); ok {
+			sum += v
+		}
+	}
+	res["total_ms"] = elapsed.Milliseconds()
+	res["phases_ms"] = sum
+	if ms := elapsed.Milliseconds(); ms > 0 {
+		res["phases_pct"] = int(sum * 100 / ms)
+	}
+}
+
+// editBufferProbe is one read of the edit buffer decoded both ways: the raw
+// patch bytes and the hash of the chunk payloads it was decoded from.
+type editBufferProbe struct {
+	raw  []byte
+	hash string
+}
+
+// readEditBufferProbe reads the edit buffer once and derives both views.
+// EditBufferRaw and EditBufferHash each issue their own full dump request for
+// the same answer; this does one request, decoded and hashed.
+func readEditBufferProbe(s *device.Session, timeout time.Duration, attempts int) (editBufferProbe, error) {
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		d, err := s.RequestStoredDump(0x3FFF, timeout)
+		if err == nil && d != nil && d.Footer.Payload != nil && len(d.Chunks) > 0 {
+			chunks := dumpChunkPayloads(d)
+			dec, derr := patchpkg.DecodeRawPatch(chunks)
+			if derr != nil {
+				// Complete data that will not decode is not device silence:
+				// retrying cannot fix it.
+				return editBufferProbe{}, derr
+			}
+			h := sha256.New()
+			for _, c := range d.Chunks {
+				h.Write(c.Payload)
+			}
+			return editBufferProbe{raw: dec.RawPatch, hash: hex.EncodeToString(h.Sum(nil))}, nil
+		}
+		if err == nil {
+			err = device.ErrIncompleteDump
+		}
+		lastErr = err
+		if i+1 < attempts {
+			time.Sleep(bufProbeGap)
+		}
+	}
+	if lastErr == nil {
+		lastErr = device.ErrIncompleteDump
+	}
+	return editBufferProbe{}, lastErr
+}
+
+// waitBufMatch polls the buffer until it holds exactly want. This is the
+// UPLOAD_INERT guard in its strongest form: STORE is only sent once the device
+// reports the loaded preset, whether or not the load changed anything.
+func waitBufMatch(s *device.Session, want []byte, attempts int, timeout time.Duration) (bool, int, error) {
+	var lastErr error
+	readsOK := false
+	for i := 0; i < attempts; i++ {
+		p, err := readEditBufferProbe(s, timeout, 1)
+		if err != nil {
+			lastErr = err
+		} else {
+			readsOK = true
+			if string(p.raw) == string(want) {
+				return true, i + 1, nil
+			}
+		}
+		if i+1 < attempts {
+			time.Sleep(bufProbeGap)
+		}
+	}
+	if readsOK {
+		return false, attempts, nil
+	}
+	return false, attempts, lastErr
+}
+
+// waitBufStable returns the buffer once two consecutive reads agree, i.e. the
+// unit has settled after a load. Used when no before-state was readable.
+func waitBufStable(s *device.Session, attempts int, timeout time.Duration) (editBufferProbe, int, error) {
+	var prev string
+	var last editBufferProbe
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		p, err := readEditBufferProbe(s, timeout, 1)
+		if err != nil {
+			lastErr = err
+		} else {
+			if prev != "" && p.hash == prev {
+				return p, i + 1, nil
+			}
+			prev = p.hash
+			last = p
+		}
+		if i+1 < attempts {
+			time.Sleep(bufProbeGap)
+		}
+	}
+	if prev != "" {
+		return last, attempts, nil
+	}
+	return editBufferProbe{}, attempts, lastErr
 }
 
 // ---- create: donor + recipe → target slot -----------------------------------
@@ -1017,7 +1194,7 @@ func cmdCreate(args []string, log *slog.Logger) {
 	if err != nil {
 		fail(err)
 	}
-	writeSlot(s, o.to, loadDump, afterRaw, chunkPayloads(applied), false, true, res)
+	writeSlot(s, o.to, loadDump, afterRaw, chunkPayloads(applied), nil, true, res)
 	ok, _ := res["raw_equal"].(bool)
 	// A load the unit dropped would leave the old name in the slot, and the
 	// canonical comparison alone cannot see that: check the name it reports.
