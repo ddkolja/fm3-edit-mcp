@@ -8,13 +8,16 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	backuppkg "github.com/nikolai/fm3-edit-mcp/internal/backup"
 	bodypkg "github.com/nikolai/fm3-edit-mcp/internal/body"
 	"github.com/nikolai/fm3-edit-mcp/internal/device"
 	patchpkg "github.com/nikolai/fm3-edit-mcp/internal/patch"
 	"github.com/nikolai/fm3-edit-mcp/internal/preset"
+	"github.com/nikolai/fm3-edit-mcp/internal/recipe"
 	"github.com/nikolai/fm3-edit-mcp/internal/sysex"
 	"github.com/nikolai/fm3-edit-mcp/internal/transport"
 )
@@ -108,35 +111,49 @@ func main() {
 		if err != nil {
 			fail(err)
 		}
-		bufBefore, err := s.EditBufferHash()
-		if err != nil {
-			fail(err)
-		}
-		loadRes, err := s.LoadEditBuffer(device.SplitFrames(dump), device.LoadOptions{})
-		res := cmap{"slot": slot, "load_mode": loadRes.Mode, "load_acked": loadRes.Acked}
-		if timings {
-			res["load_probe_ms"] = loadRes.ProbeMs
-			res["load_ack_ms"] = loadRes.AckMs
-			res["load_pacing_ms"] = loadRes.PacingMs
-			res["load_settle_ms"] = loadRes.SettleMs
-		}
-		if err != nil {
-			res["error"] = err.Error()
-			out(res)
-			os.Exit(1)
-		}
-		changed, err := s.WaitEditBufferChange(bufBefore, 2*time.Second)
-		if err != nil {
-			fail(err)
-		}
-		if !changed {
-			cur, rawErr := s.EditBufferRaw()
-			if rawErr != nil || string(cur) != string(wantPatchOf(pf).RawPatch) {
-				res["error"] = "UPLOAD_INERT: буфер не изменился, STORE не отправлен"
+		wantRaw := wantPatchOf(pf).RawPatch
+		res := cmap{"slot": slot}
+		// Если в буфере уже лежит ровно этот пресет ("скопировать текущий звук в
+		// другой слот"), загрузка — чистый убыток: ~1.2 s кадров, после которых
+		// STORE всё равно сохраняет буфер. Дамп не отправляем вовсе. Нечитаемый
+		// буфер (пустой прибор, мусорный ответ) не пропускает загрузку.
+		bufRaw, bufErr := s.EditBufferRaw()
+		if bufErr == nil && string(bufRaw) == string(wantRaw) {
+			res["load_mode"] = "skipped_identical"
+			res["load_acked"] = false
+			res["note"] = "буфер уже содержал этот пресет; загрузка пропущена"
+		} else {
+			bufBefore, err := s.EditBufferHash()
+			if err != nil {
+				fail(err)
+			}
+			loadRes, err := s.LoadEditBuffer(device.SplitFrames(dump), device.LoadOptions{})
+			res["load_mode"] = loadRes.Mode
+			res["load_acked"] = loadRes.Acked
+			if timings {
+				res["load_probe_ms"] = loadRes.ProbeMs
+				res["load_ack_ms"] = loadRes.AckMs
+				res["load_pacing_ms"] = loadRes.PacingMs
+				res["load_settle_ms"] = loadRes.SettleMs
+			}
+			if err != nil {
+				res["error"] = err.Error()
 				out(res)
 				os.Exit(1)
 			}
-			res["note"] = "буфер уже содержал этот пресет"
+			changed, err := s.WaitEditBufferChange(bufBefore, 2*time.Second)
+			if err != nil {
+				fail(err)
+			}
+			if !changed {
+				cur, rawErr := s.EditBufferRaw()
+				if rawErr != nil || string(cur) != string(wantRaw) {
+					res["error"] = "UPLOAD_INERT: буфер не изменился, STORE не отправлен"
+					out(res)
+					os.Exit(1)
+				}
+				res["note"] = "буфер уже содержал этот пресет"
+			}
 		}
 		res["buffer_changed"] = true
 		storePayload := []byte{0x26, 0, 0, 0, 0, 0, byte(slot & 0x7F), byte((slot >> 7) & 0x7F), 0, 0, 0, 0, 0, 0, 0}
@@ -145,9 +162,23 @@ func main() {
 			fail(err)
 		}
 		res["store_sent"] = true
-		time.Sleep(900 * time.Millisecond)
+		// Poll the slot instead of sleeping blindly after STORE. Measured on this
+		// unit: after a STORE the FM3 ignores sysex for ~1.4-2.3 s while it writes
+		// flash, so the poll window must cover that; a 1.5 s cap timed out.
+		const storePollTimeout = 3 * time.Second
+		stored, err := backuppkg.WaitStoredMatch(s, slot, wantPatchOf(pf).RawPatch, storePollTimeout)
 		if timings {
 			res["store_ms"] = time.Since(storeStart).Milliseconds()
+		}
+		if err != nil {
+			res["error"] = fmt.Sprintf("STORE_NOT_COMMITTED: poll error after %s: %v", storePollTimeout, err)
+			out(res)
+			os.Exit(1)
+		}
+		if !stored {
+			res["error"] = fmt.Sprintf("STORE_NOT_COMMITTED: слот не совпал с пресетом за %s", storePollTimeout)
+			out(res)
+			os.Exit(1)
 		}
 
 		readbackStart := time.Now()
@@ -285,6 +316,81 @@ func main() {
 			fail(err)
 		}
 		out(cmap{"out": outPath, "slot": target, "bytes": len(dump), "channel": string("ABCD"[ch])})
+	case "patch":
+		// fm3ctl patch FILE --recipe R.json --out OUT.syx — офлайн: применить
+		// рецепт к файлу пресета и записать новый .syx в тот же слот.
+		// Устройство не открывается; OUT пишется только после успешного apply.
+		if len(os.Args) < 3 {
+			usage()
+			os.Exit(2)
+		}
+		src := os.Args[2]
+		recipePath, outPath := parsePatchArgs(os.Args[3:])
+		if recipePath == "" || outPath == "" {
+			fmt.Fprintln(os.Stderr, "usage: fm3ctl patch FILE --recipe R.json --out OUT.syx")
+			os.Exit(2)
+		}
+		srcAbs, err := filepath.Abs(src)
+		if err != nil {
+			fail(err)
+		}
+		outAbs, err := filepath.Abs(outPath)
+		if err != nil {
+			fail(err)
+		}
+		if srcAbs == outAbs {
+			fail(fmt.Errorf("--out must differ from the input file %s (no in-place overwrite)", src))
+		}
+		rf, err := os.Open(recipePath)
+		if err != nil {
+			fail(err)
+		}
+		rec, err := recipe.Parse(rf)
+		rf.Close()
+		if err != nil {
+			fail(fmt.Errorf("recipe %s: %w", recipePath, err))
+		}
+		pf, err := preset.Parse(src)
+		if err != nil {
+			fail(err)
+		}
+		chunks := make([][]byte, 0, len(pf.Chunks))
+		for _, c := range pf.Chunks {
+			chunks = append(chunks, c.Payload)
+		}
+		dec, err := patchpkg.DecodeRawPatch(chunks)
+		if err != nil {
+			fail(err)
+		}
+		nameBefore, _ := patchpkg.PresetName(pf.Chunks[0].Payload)
+		raw, err := recipe.Apply(dec.RawPatch, rec)
+		if err != nil {
+			fail(fmt.Errorf("apply recipe: %w", err))
+		}
+		slot := int(pf.Head.Payload[0])<<7 | int(pf.Head.Payload[1])
+		dump, err := patchpkg.BuildDump(raw, slot)
+		if err != nil {
+			fail(err)
+		}
+		if err := os.WriteFile(outPath, dump, 0o644); err != nil {
+			fail(err)
+		}
+		// Read the artifact back: the summary reports what landed on disk.
+		back, err := preset.Parse(outPath)
+		if err != nil {
+			fail(fmt.Errorf("read back %s: %w", outPath, err))
+		}
+		backChunks := make([][]byte, 0, len(back.Chunks))
+		for _, c := range back.Chunks {
+			backChunks = append(backChunks, c.Payload)
+		}
+		backDec, err := patchpkg.DecodeRawPatch(backChunks)
+		if err != nil {
+			fail(fmt.Errorf("decode %s: %w", outPath, err))
+		}
+		nameAfter, _ := patchpkg.PresetName(back.Chunks[0].Payload)
+		out(cmap{"out": outPath, "slot": slot, "name_before": nameBefore, "name_after": nameAfter,
+			"bytes": len(dump), "crc_valid": backDec.CRCValid})
 	case "inspect":
 		if len(os.Args) < 3 {
 			usage()
@@ -727,6 +833,25 @@ func parseWriteArgs(args []string) (path, slotArg string, timings bool) {
 	return path, slotArg, timings
 }
 
+// parsePatchArgs разбирает хвост `patch FILE --recipe R.json --out OUT.syx`.
+func parsePatchArgs(args []string) (recipePath, outPath string) {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--recipe":
+			if i+1 < len(args) {
+				i++
+				recipePath = args[i]
+			}
+		case "--out":
+			if i+1 < len(args) {
+				i++
+				outPath = args[i]
+			}
+		}
+	}
+	return recipePath, outPath
+}
+
 func usage() {
 	fmt.Fprintln(os.Stderr, `fm3ctl <command>
 
@@ -747,6 +872,8 @@ func usage() {
   switch SLOT               переключить пресет (fn=0x01 sub=0x27)
   store SLOT                сохранить буфер в слот (fn=0x01 sub=0x26)
   setamp SRC --slot N ...   правка ампа: --type --drive --bass --mid --treble --master --presence
+  patch FILE --recipe R.json --out OUT.syx
+                            офлайн: применить рецепт и записать новый .syx (без устройства)
   setparam EID PARAM VALUE  непрерывная ручка (float32 display/10)
   settype EID TYPE          тип модели блока
   scene N / chan EID CH     сцена и канал блока
