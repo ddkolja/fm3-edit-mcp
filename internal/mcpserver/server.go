@@ -20,6 +20,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/nikolai/fm3-edit-mcp/internal/backup"
 	"github.com/nikolai/fm3-edit-mcp/internal/body"
 	"github.com/nikolai/fm3-edit-mcp/internal/device"
 	"github.com/nikolai/fm3-edit-mcp/internal/patch"
@@ -368,6 +369,26 @@ func (a *App) Register(s *mcp.Server) {
 				return nil, out, err
 			}
 			a.record("fm3_create_from_donor", true, fmt.Sprintf("donor=%d target=%d apply=%t changed=%d status=%s", in.DonorSlot, in.TargetSlot, in.Apply, len(out.ChangedFields), out.Status))
+			return nil, out, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_backup_slots",
+		Description: "Back up stored slots from..to (0..511) to dir as .syx files plus manifest.json with SHA-256 per slot. Reads only; no STORE, no edit-buffer write. resume=true reuses an existing manifest and skips slots whose file is still present."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in BackupSlotsIn) (*mcp.CallToolResult, BackupSlotsOut, error) {
+			out, err := a.BackupSlots(in)
+			if err != nil {
+				return nil, out, err
+			}
+			return nil, out, nil
+		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_restore_slots",
+		Description: "Restore slots from..to from a dir written by fm3_backup_slots. Dry run by default (apply=false): reads the manifest and current slots and reports the diff, nothing is written. With apply=true it first copies the affected slots to dir/pre-restore-<ts>, then loads, STOREs and verifies each changed slot by readback."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in RestoreSlotsIn) (*mcp.CallToolResult, RestoreSlotsOut, error) {
+			out, err := a.RestoreSlots(in)
+			if err != nil {
+				return nil, out, err
+			}
 			return nil, out, nil
 		})
 
@@ -838,7 +859,7 @@ func (a *App) diagnostics() map[string]any {
 		"status":         st,
 		"detected_port":  port,
 		"planned_port":   a.Port,
-		"tools":          []string{"fm3_connect", "fm3_disconnect", "fm3_get_connection_status", "fm3_get_device_info", "fm3_diagnostics", "fm3_read_stored_preset", "fm3_export_syx", "fm3_validate_syx", "fm3_backup_preset", "fm3_prepare_save", "fm3_save_preset", "fm3_apply_recipe", "fm3_create_from_donor", "fm3_get_operation_history"},
+		"tools":          []string{"fm3_connect", "fm3_disconnect", "fm3_get_connection_status", "fm3_get_device_info", "fm3_diagnostics", "fm3_read_stored_preset", "fm3_export_syx", "fm3_validate_syx", "fm3_backup_preset", "fm3_prepare_save", "fm3_save_preset", "fm3_apply_recipe", "fm3_create_from_donor", "fm3_backup_slots", "fm3_restore_slots", "fm3_get_operation_history"},
 		"write_enabled":  true,
 		"write_path":     "fm3_prepare_save (plan + backup + SHA-256) -> fm3_save_preset (write + STORE + readback compare)",
 		"version":        Version,
@@ -846,6 +867,120 @@ func (a *App) diagnostics() map[string]any {
 		"serial_backend": "go.bug.st/serial",
 	}
 	return out
+}
+
+// ── fm3_backup_slots / fm3_restore_slots ───────────────────────────────────
+
+// BackupSlotsIn is the fm3_backup_slots request.
+type BackupSlotsIn struct {
+	Dir    string `json:"dir" jsonschema:"destination directory for .syx files and manifest.json; empty = ~/fm3-mcp-backups"`
+	From   int    `json:"from" jsonschema:"first stored preset slot 0..511 (inclusive)"`
+	To     int    `json:"to" jsonschema:"last stored preset slot 0..511 (inclusive)"`
+	Resume bool   `json:"resume,omitempty" jsonschema:"default false: skip slots whose .syx already exists and reuse the existing manifest"`
+}
+
+// BackupSlotsOut is the fm3_backup_slots result: the manifest fields plus where
+// the backup landed. It mirrors backup.Manifest field for field.
+type BackupSlotsOut struct {
+	CreatedAt  string         `json:"created_at"`
+	Port       string         `json:"port,omitempty"`
+	From       int            `json:"from"`
+	To         int            `json:"to"`
+	Entries    []backup.Entry `json:"entries"`
+	Dir        string         `json:"dir"`
+	BackupPath string         `json:"backup_path"`
+}
+
+// RestoreSlotsIn is the fm3_restore_slots request.
+//
+// Apply defaults to false: an omitted field can never mean "write".
+type RestoreSlotsIn struct {
+	Dir   string `json:"dir" jsonschema:"directory written by fm3_backup_slots (holds manifest.json)"`
+	From  int    `json:"from" jsonschema:"first stored preset slot 0..511 (inclusive)"`
+	To    int    `json:"to" jsonschema:"last stored preset slot 0..511 (inclusive)"`
+	Apply bool   `json:"apply,omitempty" jsonschema:"default false: dry run, nothing is written; true loads, STOREs and verifies every changed slot"`
+}
+
+// RestoreSlotsOut is the fm3_restore_slots result: the report fields plus the
+// number of slots verified by readback.
+type RestoreSlotsOut struct {
+	Dir              string       `json:"dir"`
+	PreRestoreBackup string       `json:"pre_restore_backup,omitempty"`
+	DryRun           bool         `json:"dry_run,omitempty"`
+	Entries          []backup.Row `json:"entries"`
+	Verified         int          `json:"verified_count"`
+}
+
+const (
+	slotMin = 0
+	slotMax = 511
+)
+
+func checkSlotRange(from, to int) error {
+	if from < slotMin || from > slotMax || to < slotMin || to > slotMax {
+		return fmt.Errorf("slot range %d..%d out of bounds: slots are %d..%d", from, to, slotMin, slotMax)
+	}
+	if from > to {
+		return fmt.Errorf("from (%d) is greater than to (%d)", from, to)
+	}
+	return nil
+}
+
+// BackupSlots dumps stored slots from..to through internal/backup, sharing the
+// already-open session. Read-only on the device: no STORE is sent.
+func (a *App) BackupSlots(in BackupSlotsIn) (BackupSlotsOut, error) {
+	dir := in.Dir
+	if dir == "" {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, "fm3-mcp-backups")
+	}
+	out := BackupSlotsOut{Dir: dir, BackupPath: dir}
+	if err := checkSlotRange(in.From, in.To); err != nil {
+		a.record("fm3_backup_slots", false, err.Error())
+		return out, err
+	}
+	s, err := a.use()
+	if err != nil {
+		a.record("fm3_backup_slots", false, err.Error())
+		return out, err
+	}
+	man, err := backup.RunWith(s, dir, in.From, in.To, backup.Options{Resume: in.Resume})
+	out.CreatedAt, out.Port, out.From, out.To, out.Entries = man.CreatedAt, man.Port, man.From, man.To, man.Entries
+	out.BackupPath = filepath.Join(dir, "manifest.json")
+	if err != nil {
+		a.record("fm3_backup_slots", false, err.Error())
+		return out, err
+	}
+	a.record("fm3_backup_slots", true, fmt.Sprintf("dir=%s from=%d to=%d entries=%d", dir, in.From, in.To, len(man.Entries)))
+	return out, nil
+}
+
+// RestoreSlots reads DIR/manifest.json through internal/backup. It performs no
+// write unless in.Apply is set; the session is shared, never re-opened.
+func (a *App) RestoreSlots(in RestoreSlotsIn) (RestoreSlotsOut, error) {
+	out := RestoreSlotsOut{Dir: in.Dir, DryRun: !in.Apply}
+	if err := checkSlotRange(in.From, in.To); err != nil {
+		a.record("fm3_restore_slots", false, err.Error())
+		return out, err
+	}
+	s, err := a.use()
+	if err != nil {
+		a.record("fm3_restore_slots", false, err.Error())
+		return out, err
+	}
+	rep, err := backup.Restore(s, in.Dir, in.From, in.To, in.Apply)
+	out.Dir, out.PreRestoreBackup, out.DryRun, out.Entries = rep.Dir, rep.PreRestoreBackup, rep.DryRun, rep.Entries
+	for _, row := range rep.Entries {
+		if row.Verified {
+			out.Verified++
+		}
+	}
+	if err != nil {
+		a.record("fm3_restore_slots", false, err.Error())
+		return out, err
+	}
+	a.record("fm3_restore_slots", true, fmt.Sprintf("dir=%s from=%d to=%d apply=%t rows=%d verified=%d", in.Dir, in.From, in.To, in.Apply, len(rep.Entries), out.Verified))
+	return out, nil
 }
 
 // Version is the build version.
