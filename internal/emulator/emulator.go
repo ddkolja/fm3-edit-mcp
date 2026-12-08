@@ -9,6 +9,7 @@ package emulator
 
 import (
 	"sync"
+	"time"
 
 	"github.com/nikolai/fm3-edit-mcp/internal/patch"
 	"github.com/nikolai/fm3-edit-mcp/internal/sysex"
@@ -40,6 +41,9 @@ type Link struct {
 	// ackFrames makes the emulator answer every dump frame with `64 [fn] 00`,
 	// the FM9-style per-frame acknowledgement.
 	ackFrames bool
+	// storeDelay postpones the STORE commit by that much, in a goroutine, so
+	// tests can prove the host polls for the commit instead of sleeping.
+	storeDelay time.Duration
 }
 
 // NewLink creates a link that answers requests using the default 8-chunk shape.
@@ -147,6 +151,15 @@ func (l *Link) SetMute(m bool) {
 	l.mute = m
 }
 
+// SetStoreDelay makes STORE commit the slot d after the frame arrives, in a
+// goroutine. Zero (the default) keeps the commit synchronous, inside the write
+// handler.
+func (l *Link) SetStoreDelay(d time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.storeDelay = d
+}
+
 // SetIgnoreUpload makes the emulator behave like FM3 fw 13.00: the host dump is
 // accepted (bytes counted) but the edit buffer keeps its previous content.
 func (l *Link) SetIgnoreUpload(ignore bool) {
@@ -180,7 +193,11 @@ func (l *Link) answer(raw []byte) {
 	switch f.Fn {
 	case 0x03: // stored dump request
 		slot := int(sysex.Decode14(f.Payload[1], f.Payload[0]))
-		if stored, ok := l.stored[slot]; ok && len(stored) > 0 {
+		l.mu.Lock()
+		stored, ok := l.stored[slot]
+		stored = append([]byte(nil), stored...)
+		l.mu.Unlock()
+		if ok && len(stored) > 0 {
 			l.Push(stored)
 			return
 		}
@@ -260,13 +277,29 @@ func (l *Link) answer(raw []byte) {
 		l.mu.Lock()
 		l.storeCalls++
 		l.lastStoreSlot = slot
+		delay := l.storeDelay
+		var commit []byte
 		if len(l.pending) > 0 {
 			// The stored copy is addressed to its slot, like the real device:
 			// the edit-buffer head (7F 7F) is rewritten to the slot number.
-			l.stored[slot] = retargetDump(l.pending, slot)
+			commit = retargetDump(l.pending, slot)
 			l.pending = nil
+			if delay <= 0 {
+				l.stored[slot] = commit
+			}
 		}
 		l.mu.Unlock()
+		if commit == nil || delay <= 0 {
+			return
+		}
+		// The real unit acknowledges the STORE before the slot is written;
+		// commit late so a host that sleeps blindly is caught.
+		go func() {
+			time.Sleep(delay)
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.stored[slot] = commit
+		}()
 	}
 }
 
