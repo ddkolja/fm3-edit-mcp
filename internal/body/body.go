@@ -11,6 +11,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"strconv"
 )
 
 //go:embed catalog/types.json
@@ -45,6 +46,30 @@ func TypeName(block string, id int) string {
 		return ""
 	}
 	return fam[fmt.Sprint(id)]
+}
+
+// TypeID is the inverse of TypeName: it returns the catalog id of a block's type
+// name. The second result is false when the block family or the name is unknown,
+// so callers can reject a typo instead of writing id 0.
+func TypeID(block, name string) (int, bool) {
+	if typeIDs == nil || name == "" {
+		return 0, false
+	}
+	fam, ok := typeIDs[block]
+	if !ok {
+		return 0, false
+	}
+	for id, n := range fam {
+		if n != name {
+			continue
+		}
+		v, err := strconv.Atoi(id)
+		if err != nil {
+			return 0, false
+		}
+		return v, true
+	}
+	return 0, false
 }
 
 // GridCell is one placed effect on the routing grid.

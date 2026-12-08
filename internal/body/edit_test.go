@@ -149,3 +149,26 @@ func TestApplyParamsShortBodyDoesNotPanic(t *testing.T) {
 		}
 	}
 }
+
+func TestTypeIDInvertsTypeName(t *testing.T) {
+	id, ok := TypeID("Amp", "USA MK IIC+ Bright")
+	if !ok || id != 22 {
+		t.Fatalf("TypeID(%q) = (%d, %v), want (22, true)", "USA MK IIC+ Bright", id, ok)
+	}
+	if got := TypeName("Amp", id); got != "USA MK IIC+ Bright" {
+		t.Fatalf("TypeName(%d) = %q, want %q", id, got, "USA MK IIC+ Bright")
+	}
+}
+
+func TestTypeIDMisses(t *testing.T) {
+	cases := []struct{ block, name string }{
+		{"Amp", "No Such Amp"},
+		{"No Such Block", "USA MK IIC+ Bright"},
+		{"Amp", ""},
+	}
+	for _, tc := range cases {
+		if id, ok := TypeID(tc.block, tc.name); ok || id != 0 {
+			t.Errorf("TypeID(%q, %q) = (%d, %v), want (0, false)", tc.block, tc.name, id, ok)
+		}
+	}
+}
