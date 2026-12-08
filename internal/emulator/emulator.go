@@ -10,6 +10,7 @@ package emulator
 import (
 	"sync"
 
+	"github.com/nikolai/fm3-edit-mcp/internal/patch"
 	"github.com/nikolai/fm3-edit-mcp/internal/sysex"
 )
 
@@ -33,14 +34,17 @@ type Link struct {
 	lastStoreSlot int
 	// bufferChunks is the edit buffer as chunk payloads, replaced by an upload.
 	bufferChunks [][]byte
-	// ignoreUpload mimics FM3 fw 13.00: the dump is accepted but the buffer keeps
-	// its previous content, so STORE would persist a different preset.
+	// ignoreUpload mimics FM3 fw 13.00 before the 7F 7F retarget: the dump is
+	// accepted but the buffer keeps its previous content.
 	ignoreUpload bool
+	// ackFrames makes the emulator answer every dump frame with `64 [fn] 00`,
+	// the FM9-style per-frame acknowledgement.
+	ackFrames bool
 }
 
 // NewLink creates a link that answers requests using the default 8-chunk shape.
 func NewLink() *Link {
-	l := &Link{chunk: 3074, stored: map[int][]byte{}, lastStoreSlot: -1}
+	l := &Link{chunk: 3074, stored: map[int][]byte{}, lastStoreSlot: -1, ackFrames: true}
 	l.onWrite = l.answer
 	return l
 }
@@ -129,6 +133,13 @@ func (l *Link) Push(b []byte) {
 	l.toHost = append(l.toHost, b...)
 }
 
+// SetAckFrames toggles the per-frame `64 [fn] 00` acknowledgement.
+func (l *Link) SetAckFrames(on bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ackFrames = on
+}
+
 // SetMute makes the emulator stop answering (simulates a silent device).
 func (l *Link) SetMute(m bool) {
 	l.mu.Lock()
@@ -142,6 +153,17 @@ func (l *Link) SetIgnoreUpload(ignore bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.ignoreUpload = ignore
+}
+
+// ack answers a dump frame with `64 [fn] 00` when acknowledgements are on.
+func (l *Link) ack(fn byte) {
+	l.mu.Lock()
+	on := l.ackFrames
+	l.mu.Unlock()
+	if !on {
+		return
+	}
+	l.Push(sysex.Build(sysex.ModelFM3, 0x64, []byte{fn, 0x00}))
 }
 
 func (l *Link) answer(raw []byte) {
@@ -161,6 +183,12 @@ func (l *Link) answer(raw []byte) {
 		if stored, ok := l.stored[slot]; ok && len(stored) > 0 {
 			l.Push(stored)
 			return
+		}
+		if slot == patch.EditBufferSlot {
+			if reply, ok := l.editBufferDump(); ok {
+				l.Push(reply)
+				return
+			}
 		}
 		reply := make([]byte, 0, 16+8*(l.chunk+11))
 		reply = append(reply, sysex.Build(sysex.ModelFM3, 0x77, []byte{0x03, byte(slot & 0x7F), 0x00, 0x40, 0x00, 0x03})...)
@@ -193,12 +221,14 @@ func (l *Link) answer(raw []byte) {
 		l.pending = raw
 		l.writing = true
 		l.mu.Unlock()
+		l.ack(0x77)
 	case 0x78: // dump body chunk
 		l.mu.Lock()
 		if l.writing {
 			l.pending = append(l.pending, raw...)
 		}
 		l.mu.Unlock()
+		l.ack(0x78)
 	case 0x79: // dump footer: a complete upload replaces the edit buffer
 		l.mu.Lock()
 		if l.writing {
@@ -221,6 +251,7 @@ func (l *Link) answer(raw []byte) {
 			}
 		}
 		l.mu.Unlock()
+		l.ack(0x79)
 	case 0x01: // function command; only STORE (sub=0x26) commits a dump
 		if len(f.Payload) < 8 || f.Payload[0] != 0x26 {
 			return
@@ -230,11 +261,59 @@ func (l *Link) answer(raw []byte) {
 		l.storeCalls++
 		l.lastStoreSlot = slot
 		if len(l.pending) > 0 {
-			l.stored[slot] = append([]byte(nil), l.pending...)
+			// The stored copy is addressed to its slot, like the real device:
+			// the edit-buffer head (7F 7F) is rewritten to the slot number.
+			l.stored[slot] = retargetDump(l.pending, slot)
 			l.pending = nil
 		}
 		l.mu.Unlock()
 	}
+}
+
+// editBufferDump renders the current buffer as the unit does for a fn=0x03
+// request addressed to 0x3FFF: head `7F 00`, the buffered chunks, and the XOR
+// footer of the decoded patch.
+func (l *Link) editBufferDump() ([]byte, bool) {
+	l.mu.Lock()
+	chunks := append([][]byte(nil), l.bufferChunks...)
+	l.mu.Unlock()
+	if len(chunks) == 0 {
+		return nil, false
+	}
+	dec, err := patch.DecodeRawPatch(chunks)
+	if err != nil {
+		return nil, false
+	}
+	xor := patch.ComputeRawPatchXOR(dec.RawPatch)
+	reply := sysex.Build(sysex.ModelFM3, 0x77, []byte{0x7F, 0x00, 0x00, 0x40, 0x00})
+	for _, c := range chunks {
+		reply = append(reply, sysex.Build(sysex.ModelFM3, 0x78, c)...)
+	}
+	reply = append(reply, sysex.Build(sysex.ModelFM3, 0x79, []byte{byte(xor & 0x7F), byte((xor >> 7) & 0x7F), byte((xor >> 14) & 0x7F)})...)
+	return reply, true
+}
+
+// retargetDump rewrites a dump's 0x77 head so it addresses slot, and rebuilds
+// that frame (the frame checksum covers the head). Other frames are untouched.
+func retargetDump(dump []byte, slot int) []byte {
+	frames, _ := sysex.SplitStream(dump)
+	out := make([]byte, 0, len(dump))
+	for _, raw := range frames {
+		f, err := sysex.Parse(raw)
+		if err != nil {
+			out = append(out, raw...)
+			continue
+		}
+		if f.Fn == 0x77 && len(f.Payload) >= 2 {
+			payload := append([]byte(nil), f.Payload...)
+			payload[0] = byte((slot >> 7) & 0x7F)
+			payload[1] = byte(slot & 0x7F)
+			out = append(out, sysex.Build(f.Model, f.Fn, payload)...)
+			continue
+		}
+		out = append(out, raw...)
+	}
+	return out
 }
 
 type closedErr struct{}

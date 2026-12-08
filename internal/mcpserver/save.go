@@ -49,6 +49,14 @@ type ReadbackOut struct {
 	MatchError string `json:"match_error,omitempty"`
 }
 
+// LoadInfo reports how the edit-buffer load went on the wire.
+type LoadInfo struct {
+	Mode    string `json:"mode,omitempty"`
+	Acked   bool   `json:"acked"`
+	Frames  int    `json:"frames"`
+	Refusal string `json:"refusal,omitempty"`
+}
+
 // SaveOut is the phase-2 result.
 type SaveOut struct {
 	Status       string      `json:"status"`
@@ -59,6 +67,7 @@ type SaveOut struct {
 	SourceName   string      `json:"source_name,omitempty"`
 	BackupPath   string      `json:"backup_path,omitempty"`
 	WrittenBytes int         `json:"written_bytes"`
+	Load         LoadInfo    `json:"load"`
 	StoreSent    bool        `json:"store_sent"`
 	StoreSlot    int         `json:"store_slot"`
 	Readback     ReadbackOut `json:"readback"`
@@ -80,19 +89,11 @@ func (a *App) AttachSession(link transport.Link) {
 	a.link = nil
 }
 
-// editBufferHash fingerprints the device's working buffer. This is the only
-// honest way to tell whether an upload actually reached the device: the reply
-// stream acknowledges nothing, and a STORE saves the buffer regardless.
+// editBufferHash fingerprints the working buffer; the unit answers fn=0x03 for
+// 0x3FFF with the buffer image. This is the honest test of whether a load
+// reached the device (fn=0x43 is a different structure and does not follow it).
 func editBufferHash(s *device.Session) (string, error) {
-	eb, err := s.RequestEditBuffer(150*time.Millisecond, 3*time.Second)
-	if err != nil {
-		return "", err
-	}
-	h := sha256.New()
-	for _, b := range eb.Bodies {
-		h.Write(b.Payload)
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return s.EditBufferHash()
 }
 
 // ── shared helpers ─────────────────────────────────────────────────────────
@@ -284,7 +285,15 @@ func (a *App) SavePreset(token string) (SaveOut, error) {
 		return out, err
 	}
 
-	dump, err := patch.BuildDump(src.RawPatch, plan.TargetSlot)
+	// A load must be addressed to the edit buffer (7F 7F). The dump is taken from
+	// the source file verbatim and only its header is rewritten: rebuilding the
+	// frames from raw_patch loses the device's own chunk prefixes and the unit
+	// then refuses every chunk with result 0x11 (image size incorrect).
+	rawFile, err := os.ReadFile(plan.SourcePath)
+	if err != nil {
+		return out, err
+	}
+	dump, err := patch.RetargetDumpToEditBuffer(rawFile)
 	if err != nil {
 		return out, err
 	}
@@ -292,22 +301,22 @@ func (a *App) SavePreset(token string) (SaveOut, error) {
 	if err != nil {
 		return out, fmt.Errorf("cannot fingerprint the edit buffer: %w", err)
 	}
-	n, err := s.WritePresetDump(device.SplitFrames(dump), 3*time.Millisecond)
-	out.WrittenBytes = n
-	if err != nil {
-		a.record("fm3_save_preset", false, err.Error())
-		return out, err
+	loadRes, loadErr := s.LoadEditBuffer(device.SplitFrames(dump), device.LoadOptions{})
+	out.WrittenBytes = len(dump)
+	out.Load = LoadInfo{Mode: loadRes.Mode, Acked: loadRes.Acked, Frames: loadRes.Frames, Refusal: loadRes.Refusal}
+	if loadErr != nil {
+		a.record("fm3_save_preset", false, "load: "+loadErr.Error())
+		return out, loadErr
 	}
-	time.Sleep(700 * time.Millisecond)
-	bufAfter, err := editBufferHash(s)
+	changed, err := s.WaitEditBufferChange(bufBefore, 2*time.Second)
 	if err != nil {
 		return out, fmt.Errorf("cannot re-fingerprint the edit buffer: %w", err)
 	}
-	if bufBefore == bufAfter {
+	if !changed {
 		// The upload did not reach the buffer: STORE would overwrite the target
 		// slot with whatever preset the buffer already holds. Refuse.
 		out.Status = "upload_inert"
-		out.Note = "device ignored 0x77/0x78/0x79 (edit buffer unchanged); STORE not sent"
+		out.Note = "device ignored the edit-buffer load (buffer unchanged); STORE not sent"
 		a.record("fm3_save_preset", false, out.Note)
 		return out, ErrUploadInert
 	}

@@ -83,28 +83,63 @@ func main() {
 		}
 		out(cmap{"slot": slot, "path": path, "bytes": len(buf), "chunks": len(d.Chunks)})
 	case "write":
+		// fm3ctl write FILE [SLOT] — загрузить пресет в edit buffer (7F 7F),
+		// сохранить в слот и проверить readback'ом. Без SLOT берётся слот из head файла.
 		if len(os.Args) < 3 {
 			usage()
 			os.Exit(2)
 		}
 		path := os.Args[2]
-		// Safety: only preset envelopes, never firmware/system/IR dumps.
 		pf, err := preset.Parse(path)
 		if err != nil {
 			fail(err)
 		}
 		slot := int(pf.Head.Payload[0])<<7 | int(pf.Head.Payload[1])
-		log.Info("writing preset", "file", path, "slot", slot, "frames", len(pf.Chunks)+2)
+		if len(os.Args) > 3 {
+			slot = 0
+			fmt.Sscanf(os.Args[3], "%d", &slot)
+		}
 		s := connect(log)
 		defer s.Close()
-		n, err := s.WritePresetDump(device.SplitFrames(pf.Bytes()), 3*time.Millisecond)
+
+		// Единственный работающий путь записи: адрес 7F 7F и кадры из дампа как есть.
+		dump, err := patchpkg.RetargetDumpToEditBuffer(pf.Bytes())
 		if err != nil {
 			fail(err)
 		}
-		time.Sleep(700 * time.Millisecond)
+		bufBefore, err := s.EditBufferHash()
+		if err != nil {
+			fail(err)
+		}
+		loadRes, err := s.LoadEditBuffer(device.SplitFrames(dump), device.LoadOptions{})
+		res := cmap{"slot": slot, "load_mode": loadRes.Mode, "load_acked": loadRes.Acked}
+		if err != nil {
+			res["error"] = err.Error()
+			out(res)
+			os.Exit(1)
+		}
+		changed, err := s.WaitEditBufferChange(bufBefore, 2*time.Second)
+		if err != nil {
+			fail(err)
+		}
+		if !changed {
+			res["error"] = "UPLOAD_INERT: буфер не изменился, STORE не отправлен"
+			out(res)
+			os.Exit(1)
+		}
+		res["buffer_changed"] = true
+		storePayload := []byte{0x26, 0, 0, 0, 0, 0, byte(slot & 0x7F), byte((slot >> 7) & 0x7F), 0, 0, 0, 0, 0, 0, 0}
+		if err := s.Send(0x01, storePayload); err != nil {
+			fail(err)
+		}
+		res["store_sent"] = true
+		time.Sleep(900 * time.Millisecond)
+
 		d, err := s.RequestStoredDump(slot, 3*time.Second)
-		if d == nil || d.Footer.Payload == nil {
-			out(cmap{"written_bytes": n, "slot": slot, "verified": false, "error": fmt.Sprint(err)})
+		if err != nil || d == nil || d.Footer.Payload == nil {
+			res["read_back"] = false
+			res["error"] = fmt.Sprint(err)
+			out(res)
 			os.Exit(1)
 		}
 		got := make([][]byte, 0, len(d.Chunks))
@@ -117,7 +152,7 @@ func main() {
 		}
 		wantPatch, err1 := patchpkg.DecodeRawPatch(want)
 		gotPatch, err2 := patchpkg.DecodeRawPatch(got)
-		res := cmap{"written_bytes": n, "slot": slot, "read_back": d.Footer.Payload != nil}
+		res["read_back"] = true
 		if err1 != nil || err2 != nil {
 			res["decode_error"] = fmt.Sprint(err1, err2)
 			out(res)
@@ -648,10 +683,26 @@ func fail(err error) {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `fm3ctl <command>
-  status           port discovery + busy holder
-  diag             protocol status matrix
-  validate FILE    offline .syx validation
-  dump SLOT FILE   read stored preset into a .syx file
-  write FILE       send a .syx preset to the device, then read it back and compare
-  edit-buffer      read the active working buffer`)
+
+Чтение и диагностика:
+  status                    порт, кто держит
+  diag                      матрица возможностей протокола
+  dump SLOT FILE            прочитать пресет в .syx
+  inspect FILE              имя, CRC, блоки, сцены пресета из файла
+  validate FILE             офлайн-валидация .syx
+  edit-buffer               прочитать активный рабочий буфер (fn=0x43)
+  probe / listen            сырые пробы и приём кадров
+
+Запись (подтверждено на FM3 fw 13.00):
+  write FILE [SLOT]         загрузить пресет в буфер (7F 7F), STORE, readback
+  clone SRC DST             копировать пресет из файла в слот (старый путь)
+  switch SLOT               переключить пресет (fn=0x01 sub=0x27)
+  store SLOT                сохранить буфер в слот (fn=0x01 sub=0x26)
+  setamp SRC --slot N ...   правка ампа: --type --drive --bass --mid --treble --master --presence
+  setparam EID PARAM VALUE  непрерывная ручка (float32 display/10)
+  settype EID TYPE          тип модели блока
+  scene N / chan EID CH     сцена и канал блока
+  push FILE                 отправить дамп без STORE (диагностика)
+  trysubs EID PARAM VALUE   перебор sub-action (диагностика)
+  buildmop ...              сборка пресета (исследовательское)`)
 }
