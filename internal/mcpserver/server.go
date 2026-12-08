@@ -359,6 +359,18 @@ func (a *App) Register(s *mcp.Server) {
 			return nil, out, nil
 		})
 
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_create_from_donor",
+		Description: "Create a preset in a target slot from a donor slot plus a declarative recipe. Preview by default: the donor is read, the recipe applied offline and the diff returned with nothing written. With apply=true the applied image goes through the guarded save path against target_slot (backup, SHA-256 pins, STORE, readback); success is only claimed from the readback."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in CreateFromDonorIn) (*mcp.CallToolResult, CreateFromDonorOut, error) {
+			out, err := a.CreateFromDonor(in)
+			if err != nil {
+				a.record("fm3_create_from_donor", false, err.Error())
+				return nil, out, err
+			}
+			a.record("fm3_create_from_donor", true, fmt.Sprintf("donor=%d target=%d apply=%t changed=%d status=%s", in.DonorSlot, in.TargetSlot, in.Apply, len(out.ChangedFields), out.Status))
+			return nil, out, nil
+		})
+
 	mcp.AddTool(s, &mcp.Tool{Name: "fm3_get_operation_history", Description: "Recent tool invocations with outcome."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in Empty) (*mcp.CallToolResult, HistoryOut, error) {
 			a.mu.Lock()
@@ -489,24 +501,147 @@ func (a *App) ApplyRecipe(in ApplyRecipeIn) (ApplyRecipeOut, error) {
 // the image is framed into a .syx in a temp directory, then PrepareSave (backup
 // + SHA-256 pins) and SavePreset (STORE + readback) run unchanged.
 func (a *App) writeRecipe(slot int, rawPatch []byte, dir string) (SaveOut, error) {
+	res, _, _, err := a.writeApplied(slot, rawPatch, dir)
+	return res, err
+}
+
+// writeApplied stages an applied raw_patch as a .syx in a temp directory and
+// runs the guarded save unchanged, reporting the prepare step and the write
+// step separately so callers can account for both phases.
+func (a *App) writeApplied(slot int, rawPatch []byte, dir string) (SaveOut, time.Duration, time.Duration, error) {
 	dump, err := patch.BuildDump(rawPatch, slot)
 	if err != nil {
-		return SaveOut{}, err
+		return SaveOut{}, 0, 0, err
 	}
 	tmp, err := os.MkdirTemp("", "fm3-recipe-")
 	if err != nil {
-		return SaveOut{}, err
+		return SaveOut{}, 0, 0, err
 	}
 	defer os.RemoveAll(tmp)
 	src := filepath.Join(tmp, fmt.Sprintf("slot%03d-recipe.syx", slot))
 	if err := os.WriteFile(src, dump, 0o644); err != nil {
-		return SaveOut{}, err
+		return SaveOut{}, 0, 0, err
 	}
+	prepStart := time.Now()
 	plan, err := a.PrepareSave(PrepareSaveIn{TargetSlot: slot, Source: src, Dir: dir})
+	prep := time.Since(prepStart)
 	if err != nil {
-		return SaveOut{}, fmt.Errorf("prepare: %w", err)
+		return SaveOut{}, prep, 0, fmt.Errorf("prepare: %w", err)
 	}
-	return a.SavePreset(plan.Token)
+	saveStart := time.Now()
+	res, err := a.SavePreset(plan.Token)
+	return res, prep, time.Since(saveStart), err
+}
+
+// ── fm3_create_from_donor ──────────────────────────────────────────────────
+
+// CreateFromDonorIn is the fm3_create_from_donor request.
+//
+// Apply is a plain bool on purpose: only an explicit true reaches the write
+// path, so an omitted field can never be read as "write".
+type CreateFromDonorIn struct {
+	DonorSlot  int           `json:"donor_slot" jsonschema:"stored slot whose preset is the starting point (0..511)"`
+	TargetSlot int           `json:"target_slot" jsonschema:"stored slot that will be overwritten (0..511); must differ from donor_slot"`
+	Recipe     recipe.Recipe `json:"recipe" jsonschema:"declarative preset change applied to the donor before it is written"`
+	Apply      bool          `json:"apply" jsonschema:"default false: compute the diff only, nothing is written"`
+	Dir        string        `json:"dir,omitempty" jsonschema:"backup directory for a real run; default ~/fm3-mcp-backups"`
+}
+
+// CreateFromDonorOut is the fm3_create_from_donor result.
+//
+// LoadMs times the guarded prepare step (stage the .syx, read the target, back
+// it up, pin both sides), StoreMs the guarded write (edit-buffer load, STORE,
+// readback). ReadbackMs stays 0 because the readback runs inside that write and
+// is reported through Readback.
+type CreateFromDonorOut struct {
+	Status        string      `json:"status"`
+	OK            bool        `json:"ok"`
+	TargetSlot    int         `json:"target_slot"`
+	BackupPath    string      `json:"backup_path,omitempty"`
+	NameBefore    string      `json:"name_before"`
+	NameAfter     string      `json:"name_after"`
+	ChangedFields []string    `json:"changed_fields"`
+	Readback      ReadbackOut `json:"readback"`
+	LoadMs        int64       `json:"load_ms"`
+	StoreMs       int64       `json:"store_ms"`
+	ReadbackMs    int64       `json:"readback_ms"`
+}
+
+// CreateFromDonor reads the donor slot, applies the recipe offline and, with
+// apply=true, writes the result to target_slot through the guarded save path.
+// A bad recipe or an unknown amp type fails with the recipe's own error text
+// (validation message, UNKNOWN_TYPE) before anything is written.
+//
+// The preview (apply=false) is the diff of the donor against the same donor
+// with the recipe applied: name_before is the donor's name, name_after the
+// applied one, changed_fields the sorted vocabulary diffRecipe produces.
+func (a *App) CreateFromDonor(in CreateFromDonorIn) (CreateFromDonorOut, error) {
+	out := CreateFromDonorOut{TargetSlot: in.TargetSlot, ChangedFields: []string{}}
+	if in.DonorSlot < 0 || in.DonorSlot > 511 {
+		return out, errors.New("donor_slot out of range 0..511")
+	}
+	if in.TargetSlot < 0 || in.TargetSlot > 511 {
+		return out, errors.New("target_slot out of range 0..511")
+	}
+	if in.DonorSlot == in.TargetSlot {
+		return out, fmt.Errorf("donor_slot and target_slot are both %d: a create needs two different slots", in.DonorSlot)
+	}
+	// The recipe arrives as a typed value, which skips the format's validation;
+	// re-parse it so a bad recipe fails with the same text the CLI reports.
+	rawRecipe, err := json.Marshal(in.Recipe)
+	if err != nil {
+		return out, fmt.Errorf("recipe: %w", err)
+	}
+	rec, err := recipe.Parse(bytes.NewReader(rawRecipe))
+	if err != nil {
+		return out, fmt.Errorf("recipe: %w", err)
+	}
+	s, err := a.use()
+	if err != nil {
+		return out, err
+	}
+	donor, nameBefore, err := a.slotRaw(s, in.DonorSlot)
+	if err != nil {
+		return out, fmt.Errorf("cannot read donor slot %d: %w", in.DonorSlot, err)
+	}
+	if donor.Empty {
+		return out, fmt.Errorf("EMPTY_PATCH: donor slot %d carries no preset body", in.DonorSlot)
+	}
+	// Apply on a copy: recipe.Apply never modifies the buffer it is given.
+	afterRaw, err := recipe.Apply(donor.RawPatch, rec)
+	if err != nil {
+		return out, err
+	}
+	nameAfter, afterBody, err := framedBody(afterRaw, in.TargetSlot)
+	if err != nil {
+		return out, err
+	}
+	out.NameBefore = nameBefore
+	out.NameAfter = nameAfter
+	for _, c := range diffRecipe(donor.Body, afterBody, rec, nameBefore, nameAfter) {
+		out.ChangedFields = append(out.ChangedFields, c.Field)
+	}
+	if !in.Apply {
+		out.Status = "dry_run"
+		return out, nil
+	}
+	// Real run: never a bare STORE. The applied donor image is handed to the
+	// same guarded save path fm3_apply_recipe uses, addressed to target_slot.
+	res, prep, write, err := a.writeApplied(in.TargetSlot, afterRaw, in.Dir)
+	out.LoadMs = prep.Milliseconds()
+	out.StoreMs = write.Milliseconds()
+	out.BackupPath = res.BackupPath
+	out.Readback = res.Readback
+	// Success is readback only.
+	out.OK = res.Readback.Read && res.Readback.RawEqual
+	out.Status = res.Status
+	if err != nil {
+		return out, err
+	}
+	if !out.OK && out.Status == "verified_by_readback" {
+		out.Status = "verify_failed"
+	}
+	return out, nil
 }
 
 // framedBody re-frames an applied raw_patch into a .syx dump and decodes it the
@@ -703,7 +838,7 @@ func (a *App) diagnostics() map[string]any {
 		"status":         st,
 		"detected_port":  port,
 		"planned_port":   a.Port,
-		"tools":          []string{"fm3_connect", "fm3_disconnect", "fm3_get_connection_status", "fm3_get_device_info", "fm3_diagnostics", "fm3_read_stored_preset", "fm3_export_syx", "fm3_validate_syx", "fm3_backup_preset", "fm3_prepare_save", "fm3_save_preset", "fm3_apply_recipe", "fm3_get_operation_history"},
+		"tools":          []string{"fm3_connect", "fm3_disconnect", "fm3_get_connection_status", "fm3_get_device_info", "fm3_diagnostics", "fm3_read_stored_preset", "fm3_export_syx", "fm3_validate_syx", "fm3_backup_preset", "fm3_prepare_save", "fm3_save_preset", "fm3_apply_recipe", "fm3_create_from_donor", "fm3_get_operation_history"},
 		"write_enabled":  true,
 		"write_path":     "fm3_prepare_save (plan + backup + SHA-256) -> fm3_save_preset (write + STORE + readback compare)",
 		"version":        Version,

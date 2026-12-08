@@ -57,6 +57,12 @@ type LoadInfo struct {
 	Refusal string `json:"refusal,omitempty"`
 }
 
+// LoadModeSkippedIdentical is reported when the edit buffer already held exactly
+// the source preset, so no dump frame was sent at all (Acked stays false and
+// Frames 0: nothing went on the wire). STORE and the readback still run, and ok
+// is still decided by the readback alone.
+const LoadModeSkippedIdentical = "skipped_identical"
+
 // SaveOut is the phase-2 result.
 type SaveOut struct {
 	Status       string      `json:"status"`
@@ -342,45 +348,56 @@ func (a *App) SavePreset(token string) (SaveOut, error) {
 		return out, err
 	}
 
-	// A load must be addressed to the edit buffer (7F 7F). The dump is taken from
-	// the source file verbatim and only its header is rewritten: rebuilding the
-	// frames from raw_patch loses the device's own chunk prefixes and the unit
-	// then refuses every chunk with result 0x11 (image size incorrect).
-	rawFile, err := os.ReadFile(plan.SourcePath)
-	if err != nil {
-		return out, err
-	}
-	dump, err := patch.RetargetDumpToEditBuffer(rawFile)
-	if err != nil {
-		return out, err
-	}
-	bufBefore, err := editBufferHash(s)
-	if err != nil {
-		return out, fmt.Errorf("cannot fingerprint the edit buffer: %w", err)
-	}
-	loadRes, loadErr := s.LoadEditBuffer(device.SplitFrames(dump), device.LoadOptions{})
-	out.WrittenBytes = len(dump)
-	out.Load = LoadInfo{Mode: loadRes.Mode, Acked: loadRes.Acked, Frames: loadRes.Frames, Refusal: loadRes.Refusal}
-	if loadErr != nil {
-		a.record("fm3_save_preset", false, "load: "+loadErr.Error())
-		return out, loadErr
-	}
-	changed, err := s.WaitEditBufferChange(bufBefore, 2*time.Second)
-	if err != nil {
-		return out, fmt.Errorf("cannot re-fingerprint the edit buffer: %w", err)
-	}
-	if !changed {
-		// The buffer did not move: either the unit ignored the load, or the
-		// buffer already holds exactly this preset (a plain copy to another
-		// slot). Only the second case may go on to STORE.
-		cur, rawErr := s.EditBufferRaw()
-		if rawErr != nil || string(cur) != string(src.RawPatch) {
-			out.Status = "upload_inert"
-			out.Note = "device ignored the edit-buffer load (buffer unchanged); STORE not sent"
-			a.record("fm3_save_preset", false, out.Note)
-			return out, ErrUploadInert
+	// A dump into a buffer that already holds exactly this preset is pure cost:
+	// measured on FM3 fw 13.00 it buys nothing and only delays the STORE, so the
+	// "copy my current preset to another slot" case skips the ~1.2 s load and
+	// goes straight to STORE. The result is still only trusted from the readback.
+	// An unreadable buffer (empty unit, garbage reply) never skips: it loads.
+	bufRaw, bufErr := s.EditBufferRaw()
+	if bufErr == nil && string(bufRaw) == string(src.RawPatch) {
+		out.Load = LoadInfo{Mode: LoadModeSkippedIdentical}
+		out.Note = "edit buffer already held this preset; the load was skipped"
+	} else {
+		// A load must be addressed to the edit buffer (7F 7F). The dump is taken from
+		// the source file verbatim and only its header is rewritten: rebuilding the
+		// frames from raw_patch loses the device's own chunk prefixes and the unit
+		// then refuses every chunk with result 0x11 (image size incorrect).
+		rawFile, err := os.ReadFile(plan.SourcePath)
+		if err != nil {
+			return out, err
 		}
-		out.Note = "edit buffer already held this preset; load was a no-op"
+		dump, err := patch.RetargetDumpToEditBuffer(rawFile)
+		if err != nil {
+			return out, err
+		}
+		bufBefore, err := editBufferHash(s)
+		if err != nil {
+			return out, fmt.Errorf("cannot fingerprint the edit buffer: %w", err)
+		}
+		loadRes, loadErr := s.LoadEditBuffer(device.SplitFrames(dump), device.LoadOptions{})
+		out.WrittenBytes = len(dump)
+		out.Load = LoadInfo{Mode: loadRes.Mode, Acked: loadRes.Acked, Frames: loadRes.Frames, Refusal: loadRes.Refusal}
+		if loadErr != nil {
+			a.record("fm3_save_preset", false, "load: "+loadErr.Error())
+			return out, loadErr
+		}
+		changed, err := s.WaitEditBufferChange(bufBefore, 2*time.Second)
+		if err != nil {
+			return out, fmt.Errorf("cannot re-fingerprint the edit buffer: %w", err)
+		}
+		if !changed {
+			// The buffer did not move: either the unit ignored the load, or the
+			// buffer already holds exactly this preset (a plain copy to another
+			// slot). Only the second case may go on to STORE.
+			cur, rawErr := s.EditBufferRaw()
+			if rawErr != nil || string(cur) != string(src.RawPatch) {
+				out.Status = "upload_inert"
+				out.Note = "device ignored the edit-buffer load (buffer unchanged); STORE not sent"
+				a.record("fm3_save_preset", false, out.Note)
+				return out, ErrUploadInert
+			}
+			out.Note = "edit buffer already held this preset; load was a no-op"
+		}
 	}
 	time.Sleep(200 * time.Millisecond)
 

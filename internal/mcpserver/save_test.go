@@ -342,3 +342,72 @@ func TestSaveRefusesInertUpload(t *testing.T) {
 		t.Fatal("target slot changed although the save was refused")
 	}
 }
+
+// TestSaveSkipsLoadWhenBufferAlreadyHoldsSource locks the cheapest copy path:
+// when the edit buffer already holds exactly the source preset, the ~1.2 s load
+// is pure cost (measured on the FM3: it only delays the STORE), so no dump frame
+// must go out and the mode must say so. When the buffer holds something else the
+// load must still run, exactly once.
+func TestSaveSkipsLoadWhenBufferAlreadyHoldsSource(t *testing.T) {
+	t.Run("identical buffer skips the load", func(t *testing.T) {
+		seedBytes, _ := os.ReadFile(seededPreset)
+		link := emulator.NewLink()
+		link.SeedSlot(targetSlot, seedBytes)
+		link.SeedEditBuffer(chunkPayloads(t, srcPreset))
+		app := newTestApp(t, link)
+
+		plan, err := app.PrepareSave(PrepareSaveIn{TargetSlot: targetSlot, Source: srcPreset, Dir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := app.SavePreset(plan.Token)
+		if err != nil {
+			t.Fatalf("save: %v (out=%+v)", err, out)
+		}
+		if !out.OK || out.Status != "verified_by_readback" {
+			t.Fatalf("save not verified: %+v", out)
+		}
+		if out.Load.Mode != "skipped_identical" {
+			t.Fatalf("load mode = %q, want skipped_identical (out=%+v)", out.Load.Mode, out)
+		}
+		if out.Load.Frames != 0 {
+			t.Fatalf("load reported %d frames, want 0", out.Load.Frames)
+		}
+		if n := link.DumpUploads(); n != 0 {
+			t.Fatalf("a load was still sent into an identical buffer: %d dump uploads", n)
+		}
+		if link.StoreCalls() != 1 {
+			t.Fatalf("store calls = %d, want 1", link.StoreCalls())
+		}
+		t.Logf("identical buffer: load mode=%q frames=%d dump_uploads=%d store_calls=%d",
+			out.Load.Mode, out.Load.Frames, link.DumpUploads(), link.StoreCalls())
+	})
+
+	t.Run("different buffer still loads", func(t *testing.T) {
+		seedBytes, _ := os.ReadFile(seededPreset)
+		link := emulator.NewLink()
+		link.SeedSlot(targetSlot, seedBytes)
+		link.SeedEditBuffer(chunkPayloads(t, seededPreset)) // buffer holds another preset
+		app := newTestApp(t, link)
+
+		plan, err := app.PrepareSave(PrepareSaveIn{TargetSlot: targetSlot, Source: srcPreset, Dir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := app.SavePreset(plan.Token)
+		if err != nil {
+			t.Fatalf("save: %v (out=%+v)", err, out)
+		}
+		if !out.OK {
+			t.Fatalf("save not verified: %+v", out)
+		}
+		if out.Load.Mode != "acked" && out.Load.Mode != "unacked" {
+			t.Fatalf("load mode = %q, want acked or unacked", out.Load.Mode)
+		}
+		if n := link.DumpUploads(); n != 1 {
+			t.Fatalf("dump uploads = %d, want exactly 1", n)
+		}
+		t.Logf("different buffer: load mode=%q frames=%d dump_uploads=%d",
+			out.Load.Mode, out.Load.Frames, link.DumpUploads())
+	})
+}
