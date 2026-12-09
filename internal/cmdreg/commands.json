@@ -1,0 +1,374 @@
+{
+  "schema": 1,
+  "commands": [
+    {
+      "surface": "cli",
+      "name": "status",
+      "args": "",
+      "device": false,
+      "writes": false,
+      "status": "diagnostic",
+      "summary": "Print the detected serial port and the process holding it."
+    },
+    {
+      "surface": "cli",
+      "name": "diag",
+      "args": "",
+      "device": false,
+      "writes": false,
+      "status": "diagnostic",
+      "summary": "Report port discovery, busy holder and the protocol capability matrix."
+    },
+    {
+      "surface": "cli",
+      "name": "validate",
+      "args": "FILE",
+      "device": false,
+      "writes": false,
+      "status": "offline",
+      "summary": "Validate a .syx preset offline: framing, envelope and checksums."
+    },
+    {
+      "surface": "cli",
+      "name": "dump",
+      "args": "SLOT FILE",
+      "device": true,
+      "writes": false,
+      "status": "hardware_verified",
+      "summary": "Read a stored preset into a .syx file via fn=0x03."
+    },
+    {
+      "surface": "cli",
+      "name": "write",
+      "args": "FILE [SLOT] [--timings]",
+      "device": true,
+      "writes": true,
+      "status": "hardware_verified",
+      "summary": "Load a preset into the edit buffer at 7F 7F, STORE it, and verify by readback."
+    },
+    {
+      "surface": "cli",
+      "name": "create",
+      "args": "--from SLOT | --file F --recipe R.json --to SLOT [--apply]",
+      "device": true,
+      "writes": true,
+      "status": "hardware_verified",
+      "summary": "Build a preset from a donor (slot or file) plus a recipe; prints the diff unless --apply is given; the port opens only for --from or --apply."
+    },
+    {
+      "surface": "cli",
+      "name": "bench",
+      "args": "pacing",
+      "device": true,
+      "writes": true,
+      "status": "diagnostic",
+      "summary": "Measure edit-buffer load pacing across candidate delays and runs."
+    },
+    {
+      "surface": "cli",
+      "name": "backup",
+      "args": "DIR [--slots A-B] [--resume] [--reclaim]",
+      "device": true,
+      "writes": false,
+      "status": "hardware_verified",
+      "summary": "Back up stored slots plus manifest.json with a SHA-256 per slot."
+    },
+    {
+      "surface": "cli",
+      "name": "restore",
+      "args": "DIR [--slots A-B] [--apply] [--reclaim]",
+      "device": true,
+      "writes": true,
+      "status": "hardware_verified",
+      "summary": "Restore slots from a backup directory; dry run unless --apply is given."
+    },
+    {
+      "surface": "cli",
+      "name": "setamp",
+      "args": "SRC --slot N [--ch A] [--type/--drive/--bass/--mid/--treble/--master/--presence] --out DST",
+      "device": false,
+      "writes": false,
+      "status": "hardware_verified",
+      "summary": "Edit amp knobs offline in a preset file and write a new .syx; the write path is hardware-verified, but the knob names (drive/bass/mid/treble/master/presence) are unverified - suspected byte/word offset shift, open question Q1 in the param-catalog plan."
+    },
+    {
+      "surface": "cli",
+      "name": "patch",
+      "args": "FILE --recipe R.json --out OUT.syx",
+      "device": false,
+      "writes": false,
+      "status": "offline",
+      "summary": "Apply a declarative recipe offline and write the patched .syx."
+    },
+    {
+      "surface": "cli",
+      "name": "inspect",
+      "args": "FILE",
+      "device": false,
+      "writes": false,
+      "status": "offline",
+      "summary": "Show name, CRC, blocks, grid and scene names of a preset file."
+    },
+    {
+      "surface": "cli",
+      "name": "push",
+      "args": "FILE",
+      "device": true,
+      "writes": true,
+      "status": "diagnostic",
+      "summary": "Send a preset dump to the edit buffer without STORE, then compare the buffer."
+    },
+    {
+      "surface": "cli",
+      "name": "trysubs",
+      "args": "EID PARAM VALUE",
+      "device": true,
+      "writes": true,
+      "status": "diagnostic",
+      "summary": "Probe sub-action variants for a param frame; writes scratch slot 199 (diagnostic only)."
+    },
+    {
+      "surface": "cli",
+      "name": "probe",
+      "args": "EID PARAM ORD",
+      "device": true,
+      "writes": true,
+      "status": "diagnostic",
+      "summary": "Send one typed param frame and dump the frames the unit answers with."
+    },
+    {
+      "surface": "cli",
+      "name": "listen",
+      "args": "[SECONDS]",
+      "device": true,
+      "writes": false,
+      "status": "diagnostic",
+      "summary": "Capture incoming sysex frames for a fixed period (default 5 s)."
+    },
+    {
+      "surface": "cli",
+      "name": "buildmop",
+      "args": "SLOT",
+      "device": true,
+      "writes": true,
+      "status": "research",
+      "summary": "Research path: build an amp-heavy preset in a slot and read it back."
+    },
+    {
+      "surface": "cli",
+      "name": "scene",
+      "args": "N",
+      "device": true,
+      "writes": true,
+      "status": "hardware_verified",
+      "summary": "Switch the active scene (fn=0x0C)."
+    },
+    {
+      "surface": "cli",
+      "name": "chan",
+      "args": "EID CH",
+      "device": true,
+      "writes": true,
+      "status": "hardware_verified",
+      "summary": "Set the active channel of a block (fn=0x0B)."
+    },
+    {
+      "surface": "cli",
+      "name": "setparam",
+      "args": "EID PARAM VALUE",
+      "device": true,
+      "writes": true,
+      "status": "hardware_verified",
+      "summary": "Write a continuous knob by effect id and param id (normalized display/10)."
+    },
+    {
+      "surface": "cli",
+      "name": "settype",
+      "args": "EID PARAM ORD",
+      "device": true,
+      "writes": true,
+      "status": "hardware_verified",
+      "summary": "Write an enum or model-type parameter by ordinal."
+    },
+    {
+      "surface": "cli",
+      "name": "switch",
+      "args": "SLOT",
+      "device": true,
+      "writes": true,
+      "status": "hardware_verified",
+      "summary": "Switch the active preset (fn=0x01 sub=0x27) and confirm by edit-buffer readback."
+    },
+    {
+      "surface": "cli",
+      "name": "store",
+      "args": "SLOT",
+      "device": true,
+      "writes": true,
+      "status": "hardware_verified",
+      "summary": "STORE the edit buffer into a slot (fn=0x01 sub=0x26) and poll the slot for it."
+    },
+    {
+      "surface": "cli",
+      "name": "clone",
+      "args": "SRC DST",
+      "device": true,
+      "writes": true,
+      "status": "hardware_verified",
+      "summary": "Copy a preset file into a slot through load, STORE and readback verification."
+    },
+    {
+      "surface": "cli",
+      "name": "edit-buffer",
+      "args": "",
+      "device": true,
+      "writes": false,
+      "status": "diagnostic",
+      "summary": "Read the active edit buffer (fn=0x43)."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_connect",
+      "args": "{port?}",
+      "device": true,
+      "writes": false,
+      "status": "diagnostic",
+      "summary": "Open the exclusive USB-CDC control channel; returns DEVICE_BUSY when another app holds the port."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_disconnect",
+      "args": "{}",
+      "device": false,
+      "writes": false,
+      "status": "diagnostic",
+      "summary": "Release the serial port."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_get_connection_status",
+      "args": "{}",
+      "device": false,
+      "writes": false,
+      "status": "diagnostic",
+      "summary": "Report connection state and which process holds the port."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_get_device_info",
+      "args": "{}",
+      "device": false,
+      "writes": false,
+      "status": "diagnostic",
+      "summary": "Model, grid, scenes, channels and protocol status per capability."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_diagnostics",
+      "args": "{}",
+      "device": false,
+      "writes": false,
+      "status": "diagnostic",
+      "summary": "Port discovery, busy holder and the protocol verification matrix."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_read_stored_preset",
+      "args": "{slot}",
+      "device": true,
+      "writes": false,
+      "status": "hardware_verified",
+      "summary": "Read a stored preset via fn=0x03 and summarize the .syx envelope; no write."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_export_syx",
+      "args": "{slot, path, overwrite?}",
+      "device": true,
+      "writes": false,
+      "status": "hardware_verified",
+      "summary": "Read a stored preset and write it to a .syx file; read-only on the device."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_validate_syx",
+      "args": "{path}",
+      "device": false,
+      "writes": false,
+      "status": "offline",
+      "summary": "Validate a .syx preset file offline: framing, checksums, envelope completeness."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_backup_preset",
+      "args": "{slot, dir?}",
+      "device": true,
+      "writes": false,
+      "status": "hardware_verified",
+      "summary": "Copy a stored preset to a timestamped .syx in the backup directory; read-only on the device."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_prepare_save",
+      "args": "{target_slot, source, dir?}",
+      "device": true,
+      "writes": false,
+      "status": "hardware_verified",
+      "summary": "Phase 1 of a guarded save: validate the source, read and back up the target, return a plan and token; no write."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_save_preset",
+      "args": "{token}",
+      "device": true,
+      "writes": true,
+      "status": "hardware_verified",
+      "summary": "Phase 2 of a guarded save: re-verify the pins, send the dump, STORE and verify by readback."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_apply_recipe",
+      "args": "{slot, recipe, dry_run?, dir?}",
+      "device": true,
+      "writes": true,
+      "status": "hardware_verified",
+      "summary": "Apply a recipe and return the diff; dry run by default, a real run goes through the guarded save path."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_create_from_donor",
+      "args": "{donor_slot, target_slot, recipe, apply?, dir?}",
+      "device": true,
+      "writes": true,
+      "status": "hardware_verified",
+      "summary": "Create a preset from a donor plus a recipe; preview by default, a real run uses the guarded save path."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_backup_slots",
+      "args": "{from, to, dir?, resume?}",
+      "device": true,
+      "writes": false,
+      "status": "hardware_verified",
+      "summary": "Back up slots from..to as .syx plus manifest.json; reads only, no STORE."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_restore_slots",
+      "args": "{dir, from, to, apply?}",
+      "device": true,
+      "writes": true,
+      "status": "hardware_verified",
+      "summary": "Restore slots from a backup directory; dry run by default, apply writes and verifies each changed slot."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_get_operation_history",
+      "args": "{}",
+      "device": false,
+      "writes": false,
+      "status": "offline",
+      "summary": "List recent tool invocations with their outcome."
+    }
+  ]
+}
