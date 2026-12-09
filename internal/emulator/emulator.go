@@ -3,8 +3,11 @@
 // fn=0x03 stored dump, fn=0x43 edit buffer, and the host->device preset write
 // stream (0x77 head / 0x78 chunks / 0x79 footer) followed by a STORE.
 //
-// A write is only visible after STORE (fn=0x01, sub=0x26), mirroring the real
-// device: sending frames without a store leaves the stored slots untouched.
+// A dump becomes a stored preset only after STORE (fn=0x01, sub=0x26), mirroring
+// the real device: sending frames without a store leaves the stored slots
+// untouched. Single-parameter writes (fn=0x0B channel select, fn=0x01 sub 0x52
+// continuous / 0x09 typed) are visible in the edit buffer at once, again like
+// the unit, and land in the slot on the next STORE.
 package emulator
 
 import (
@@ -58,11 +61,18 @@ type Link struct {
 	// dropAcks makes the emulator swallow that many frame acknowledgements
 	// (fn 0x78/0x79). The frames are still accepted, so only the ack is lost.
 	dropAcks int
+	// channels is the active channel per effect id, set by fn=0x0B. Writes to
+	// an eid not listed here land in channel 0, as on a freshly loaded preset.
+	channels map[int]int
+	// paramWrites counts fn=0x01 sub 0x52/0x09 writes applied to the buffer.
+	paramWrites int
+	// paramOffset shifts the param id each write addresses (fault injection).
+	paramOffset int
 }
 
 // NewLink creates a link that answers requests using the default 8-chunk shape.
 func NewLink() *Link {
-	l := &Link{chunk: 3074, stored: map[int][]byte{}, lastStoreSlot: -1, ackFrames: true}
+	l := &Link{chunk: 3074, stored: map[int][]byte{}, channels: map[int]int{}, lastStoreSlot: -1, ackFrames: true}
 	l.onWrite = l.answer
 	return l
 }
@@ -338,8 +348,25 @@ func (l *Link) answer(raw []byte) {
 		}
 		l.mu.Unlock()
 		l.ack(0x79)
-	case 0x01: // function command; only STORE (sub=0x26) commits a dump
-		if len(f.Payload) < 8 || f.Payload[0] != 0x26 {
+	case 0x0B: // channel select: [eid lo][eid hi][ch]; the unit does not reply
+		if len(f.Payload) < 3 {
+			return
+		}
+		eid := sysex.Decode14(f.Payload[0], f.Payload[1])
+		l.mu.Lock()
+		l.selectChannelLocked(int(eid), int(f.Payload[2]))
+		l.mu.Unlock()
+	case 0x01: // function command: STORE (sub=0x26) commits a dump, sub 0x52/0x09 write one parameter
+		if len(f.Payload) < 8 {
+			return
+		}
+		if f.Payload[0] == subContinuous || f.Payload[0] == subTyped {
+			l.mu.Lock()
+			l.applyParamLocked(f.Payload)
+			l.mu.Unlock()
+			return
+		}
+		if f.Payload[0] != 0x26 {
 			return
 		}
 		slot := int(f.Payload[6]) | int(f.Payload[7])<<7
