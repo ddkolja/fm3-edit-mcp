@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -27,6 +28,18 @@ import (
 	"github.com/nikolai/fm3-edit-mcp/internal/transport"
 )
 
+// reportPortStatus prints who holds the control endpoint. The dial-in (tty.*)
+// and call-out (cu.*) nodes are the same device, and FM3-Edit takes the cu node:
+// checking only tty.* reports a free port while every open fails with EBUSY.
+func reportPortStatus() {
+	port, err := transport.Detect()
+	if err != nil {
+		fail(err)
+	}
+	busy, holder := transport.IsBusyAny(port)
+	out(cmap{"port": port, "busy": busy, "holder": holder})
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -37,15 +50,10 @@ func main() {
 
 	switch cmd {
 	case "status":
-		port, err := transport.Detect()
-		if err != nil {
-			fail(err)
-		}
-		busy, holder := transport.IsBusy(port)
-		out(cmap{"port": port, "busy": busy, "holder": holder})
+		reportPortStatus()
 	case "diag":
 		port, _ := transport.Detect()
-		busy, holder := transport.IsBusy(port)
+		busy, holder := transport.IsBusyAny(port)
 		out(cmap{"port": port, "busy": busy, "holder": holder,
 			"protocol": cmap{
 				"framing":      "hardware_verified",
@@ -131,9 +139,25 @@ func main() {
 		defer s.Close()
 		tw.phase("connect")
 		res := cmap{"slot": slot}
-		writeSlot(s, slot, dump, wantRaw, chunkPayloads(pf), tw, false, res)
+		// The device re-encodes every loaded image with its own Huffman coder, so
+		// an offline container can never come back byte-for-byte; canonical=true
+		// compares the STORE against the buffer the unit itself produced, and the
+		// offline image is checked by body_equal. The slot name is verified after
+		// the readback, because a dropped load would otherwise look equal.
+		writeSlot(s, slot, dump, wantRaw, chunkPayloads(pf), tw, true, res)
+		nameAfter, _ := patchpkg.PresetName(pf.Chunks[0].Payload)
+		readName, _ := res["name"].(string)
+		res["name_matches"] = readName == nameAfter
+		if ok, _ := res["raw_equal"].(bool); ok && readName == nameAfter {
+			res["status"] = "verified_by_readback"
+		} else {
+			res["status"] = "verify_failed"
+		}
 		tw.total(res)
 		out(res)
+		if res["status"] != "verified_by_readback" {
+			os.Exit(1)
+		}
 	case "create":
 		// fm3ctl create --from SLOT | --file F --recipe R.json --to SLOT [--apply]
 		// Донор читается один раз (устройство или файл), рецепт применяется
@@ -336,7 +360,13 @@ func main() {
 		}
 		name, _ := patchpkg.PresetName(pf.Chunks[0].Payload)
 		bd := bodypkg.Decode(dec.Body)
-		out(cmap{"name": name, "crc_valid": dec.CRCValid, "body_bytes": len(dec.Body), "grid": bd.Grid, "blocks": bd.Blocks})
+		sceneNames := make([]string, 0, 8)
+		for i := 0; i < 8; i++ {
+			n, _ := bodypkg.SceneName(dec.Body, i)
+			sceneNames = append(sceneNames, n)
+		}
+		out(cmap{"name": name, "crc_valid": dec.CRCValid, "body_bytes": len(dec.Body),
+			"scene_names": sceneNames, "grid": bd.Grid, "blocks": bd.Blocks})
 	case "push":
 		if len(os.Args) < 3 {
 			usage()
@@ -1382,21 +1412,113 @@ func sceneBypassOf(b bodypkg.Body, name string, scene int) string {
 func knobText(v float64) string { return fmt.Sprintf("%.2f", v) }
 
 func connect(log *slog.Logger) *device.Session {
-	link, err := transport.Open("")
-	if err != nil {
-		fail(err)
+	wait, hasWait := portWait()
+	deadline := time.Now().Add(wait)
+	for {
+		link, err := transport.Open("")
+		if err == nil {
+			return device.NewSession(link, log)
+		}
+		if errors.Is(err, transport.ErrDeviceBusy) && reclaimRequested() && !editorStopped {
+			// FM3-Edit holds the call-out node exclusively: nothing else can drive
+			// the unit while it is connected. Quit it gracefully (never kill),
+			// take the port, and bring the editor back when this command is done.
+			if qerr := quitEditor(); qerr != nil {
+				fail(qerr)
+			}
+			editorStopped = true
+			continue
+		}
+		if !hasWait || !errors.Is(err, transport.ErrDeviceBusy) || time.Now().After(deadline) {
+			restoreEditor()
+			fail(err)
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
-	return device.NewSession(link, log)
+}
+
+// reclaimRequested reports whether the caller allows taking the port away from
+// FM3-Edit for the duration of one command.
+func reclaimRequested() bool {
+	if v := strings.TrimSpace(os.Getenv("FM3_RECLAIM_EDITOR")); v == "1" || strings.EqualFold(v, "true") {
+		return true
+	}
+	for _, a := range os.Args[1:] {
+		if a == "--reclaim" {
+			return true
+		}
+	}
+	return false
+}
+
+// editorStopped records that this run quit FM3-Edit and must launch it again.
+var editorStopped bool
+
+const fm3EditorBundle = "com.FractalAudio.FM3Edit"
+
+// quitEditor asks FM3-Edit to quit through AppleScript and waits for the serial
+// node to be released. A kill is never used: an unsaved-edit dialog or a hung
+// quit is reported instead of forcing the process down.
+func quitEditor() error {
+	if out, err := exec.Command("osascript", "-e", `tell application id "`+fm3EditorBundle+`" to quit`).CombinedOutput(); err != nil {
+		return fmt.Errorf("quit %s: %v (%s)", fm3EditorBundle, err, strings.TrimSpace(string(out)))
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(procsByName("FM3-Edit")) == 0 {
+			return nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return errors.New("FM3-Edit did not quit within 20s (unsaved changes?); port not taken")
+}
+
+// restoreEditor relaunches the editor this run quit. It is idempotent and safe
+// to call from the normal exit path and from fail().
+func restoreEditor() {
+	if !editorStopped {
+		return
+	}
+	editorStopped = false
+	_ = exec.Command("open", "-b", fm3EditorBundle).Run()
+}
+
+func procsByName(name string) []string {
+	out, _ := exec.Command("pgrep", "-fl", name).Output()
+	return strings.Fields(string(out))
+}
+
+// portWait reads the --wait N seconds / FM3_WAIT_PORT option: with a port held by
+// FM3-Edit the command then waits for the editor to let go instead of dying at
+// once, so closing or disconnecting the editor is all the user has to do.
+func portWait() (time.Duration, bool) {
+	secs := 0
+	has := false
+	if v := strings.TrimSpace(os.Getenv("FM3_WAIT_PORT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			secs, has = n, true
+		}
+	}
+	for i, a := range os.Args {
+		if a == "--wait" && i+1 < len(os.Args) {
+			if n, err := strconv.Atoi(os.Args[i+1]); err == nil && n > 0 {
+				secs, has = n, true
+			}
+		}
+	}
+	return time.Duration(secs) * time.Second, has
 }
 
 type cmap = map[string]any
 
 func out(v any) {
+	restoreEditor()
 	b, _ := json.MarshalIndent(v, "", "  ")
 	fmt.Println(string(b))
 }
 
 func fail(err error) {
+	restoreEditor()
 	fmt.Fprintln(os.Stderr, "error:", err)
 	os.Exit(1)
 }

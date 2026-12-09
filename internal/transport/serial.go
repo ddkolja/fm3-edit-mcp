@@ -9,6 +9,7 @@ package transport
 import (
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -65,6 +66,11 @@ func (l *SerialLink) Close() error {
 
 // Open opens a control endpoint exclusively. portName may be empty to
 // auto-detect.
+//
+// FM3_ALLOW_SHARED=1 relaxes the exclusivity gate: the endpoint is opened even
+// when another process (FM3-Edit) holds it, and detection prefers the /dev/cu.*
+// node. That is the only mode in which the line answers while the editor is
+// open; reads work reliably, writes must be verified by readback.
 func Open(portName string) (*SerialLink, error) {
 	name := portName
 	if name == "" {
@@ -74,14 +80,22 @@ func Open(portName string) (*SerialLink, error) {
 			return nil, err
 		}
 	}
-	if busy, holder := IsBusy(name); busy {
-		return nil, fmt.Errorf("%w (held by: %s)", ErrDeviceBusy, holder)
+	if !sharedAllowed() {
+		if busy, holder := IsBusyAny(name); busy {
+			return nil, fmt.Errorf("%w (held by: %s)", ErrDeviceBusy, holder)
+		}
 	}
 	mode := &serial.Mode{BaudRate: 0, DataBits: 8, Parity: serial.NoParity, StopBits: serial.OneStopBit}
 	p, err := serial.Open(name, mode)
 	if err != nil {
 		low := strings.ToLower(err.Error())
 		if strings.Contains(low, "permission") || strings.Contains(low, "busy") || strings.Contains(low, "resource") {
+			// Name the holder: with FM3-Edit open the tty node reports free while
+			// the cu node is EBUSY, and "serial port busy" alone sends the caller
+			// hunting for a process that is not there.
+			if busy, holder := IsBusyAny(name); busy {
+				return nil, fmt.Errorf("%w: %v (held by: %s)", ErrDeviceBusy, err, holder)
+			}
 			return nil, fmt.Errorf("%w: %v", ErrDeviceBusy, err)
 		}
 		return nil, fmt.Errorf("open %s: %w", name, err)
@@ -89,16 +103,55 @@ func Open(portName string) (*SerialLink, error) {
 	return &SerialLink{port: p, name: name}, nil
 }
 
-// Detect returns the first plausible FM3 control endpoint.
+// Detect returns the first plausible FM3 control endpoint. With
+// FM3_ALLOW_SHARED=1 the callout (/dev/cu.*) node is preferred, because the
+// dial-in node is EBUSY while FM3-Edit holds the device.
 func Detect() (string, error) {
-	matches, err := filepath.Glob("/dev/tty.usbmodem*")
-	if err != nil {
-		return "", err
+	shared := sharedAllowed()
+	globs := []string{"/dev/tty.usbmodem*"}
+	if shared {
+		globs = []string{"/dev/cu.usbmodem*", "/dev/tty.usbmodem*"}
 	}
-	for _, m := range matches {
-		return m, nil
+	for _, g := range globs {
+		matches, err := filepath.Glob(g)
+		if err != nil {
+			return "", err
+		}
+		for _, m := range matches {
+			return m, nil
+		}
 	}
 	return "", ErrNotConnected
+}
+
+// sharedAllowed reports whether the caller opted into opening the endpoint while
+// another process (FM3-Edit) holds it.
+func sharedAllowed() bool {
+	v := strings.TrimSpace(os.Getenv("FM3_ALLOW_SHARED"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// IsBusyAny checks the given endpoint and its dial-in/call-out twin, so a holder
+// of the other node is still reported.
+func IsBusyAny(name string) (bool, string) {
+	for _, n := range twins(name) {
+		if busy, holder := IsBusy(n); busy {
+			return true, holder
+		}
+	}
+	return false, ""
+}
+
+// twins returns the /dev/tty.* and /dev/cu.* nodes of one device (the input plus
+// its counterpart), or just name when it is not a usbmodem node.
+func twins(name string) []string {
+	switch {
+	case strings.HasPrefix(name, "/dev/tty.usbmodem"):
+		return []string{name, "/dev/cu." + strings.TrimPrefix(name, "/dev/tty.")}
+	case strings.HasPrefix(name, "/dev/cu.usbmodem"):
+		return []string{name, "/dev/tty." + strings.TrimPrefix(name, "/dev/cu.")}
+	}
+	return []string{name}
 }
 
 // IsBusy reports whether another process holds the port, plus its command line.
