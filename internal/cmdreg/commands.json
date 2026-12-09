@@ -227,6 +227,42 @@
       "summary": "Read the active edit buffer (fn=0x43)."
     },
     {
+      "surface": "cli",
+      "name": "params",
+      "args": "[BLOCK] [--usable]",
+      "device": false,
+      "writes": false,
+      "status": "offline",
+      "summary": "List parameter catalog rows as JSON, optionally for one block and only those writable by name."
+    },
+    {
+      "surface": "cli",
+      "name": "commands",
+      "args": "[--surface cli|mcp]",
+      "device": false,
+      "writes": false,
+      "status": "offline",
+      "summary": "List the registered CLI and MCP commands with args, device/write flags and status."
+    },
+    {
+      "surface": "cli",
+      "name": "fingerprint",
+      "args": "FILE --block B [--knobs a,b] --out OUT.syx",
+      "device": false,
+      "writes": false,
+      "status": "offline",
+      "summary": "Build an offline fingerprint preset: headline knobs set to channel A 16384 and B 32767, with a checklist."
+    },
+    {
+      "surface": "cli",
+      "name": "probeparam",
+      "args": "--block B (--knob K | --param-id N) --channel C (--norm F | --ordinal N) [--reclaim] | --plan FILE.json",
+      "device": true,
+      "writes": true,
+      "status": "research",
+      "summary": "Address probe on scratch slot 511: switch, write one parameter, STORE, read back and judge; exit 1 unless PASS."
+    },
+    {
       "surface": "mcp",
       "name": "fm3_connect",
       "args": "{port?}",

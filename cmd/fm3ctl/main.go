@@ -20,6 +20,7 @@ import (
 
 	backuppkg "github.com/nikolai/fm3-edit-mcp/internal/backup"
 	bodypkg "github.com/nikolai/fm3-edit-mcp/internal/body"
+	"github.com/nikolai/fm3-edit-mcp/internal/catalog"
 	"github.com/nikolai/fm3-edit-mcp/internal/device"
 	patchpkg "github.com/nikolai/fm3-edit-mcp/internal/patch"
 	"github.com/nikolai/fm3-edit-mcp/internal/preset"
@@ -757,6 +758,18 @@ func main() {
 			fail(err)
 		}
 		out(cmap{"bodies": len(d.Bodies), "head_hex": fmt.Sprintf("% x", sysex.Build(d.Head.Model, d.Head.Fn, d.Head.Payload))})
+	case "params":
+		if len(os.Args) > 2 && os.Args[2] == "read" {
+			cmdParamsRead(os.Args[3:])
+		} else {
+			cmdParams(os.Args[2:])
+		}
+	case "commands":
+		cmdCommands(os.Args[2:])
+	case "probeparam":
+		cmdProbeParam(os.Args[2:])
+	case "fingerprint":
+		cmdFingerprint(os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -1507,9 +1520,14 @@ func diffRecipeFields(before, after []byte, rec recipe.Recipe, nameBefore, nameA
 		add(pre+"master", knobText(b.Master), knobText(a.Master))
 	}
 	for _, p := range rec.Params {
-		// Knob-addressed params exist only in the MCP diff vocabulary for now;
-		// this CLI listing still speaks the legacy index form.
 		if p.Knob != "" {
+			// Knob-addressed params are listed in the catalog's vocabulary,
+			// the same one fm3_create_from_donor reports.
+			bv, okB, av, okA := catalogKnobDiff(before, after, p)
+			if !okB || !okA {
+				continue
+			}
+			add(fmt.Sprintf("params[%s.%s]", p.Block, p.Knob), bv, av)
 			continue
 		}
 		index := 0
@@ -1535,6 +1553,51 @@ func diffRecipeFields(before, after []byte, rec recipe.Recipe, nameBefore, nameA
 	}
 	sort.Strings(changed)
 	return changed
+}
+
+// catalogKnobDiff reads one knob-addressed param out of the before and after
+// bodies and renders both in the catalog row's display units. The block must
+// appear exactly once in both images; anything else is under-reported here,
+// never guessed.
+func catalogKnobDiff(before, after []byte, p recipe.ParamSpec) (string, bool, string, bool) {
+	cat, err := catalog.Default()
+	if err != nil {
+		return "", false, "", false
+	}
+	cp, err := cat.Lookup(p.Block, p.Knob)
+	if err != nil {
+		return "", false, "", false
+	}
+	cb, ok := cat.Block(p.Block)
+	if !ok {
+		return "", false, "", false
+	}
+	bBlocks := bodypkg.FindBlocks(before, cb.Cols)
+	aBlocks := bodypkg.FindBlocks(after, cb.Cols)
+	if len(bBlocks) != 1 || len(aBlocks) != 1 {
+		return "", false, "", false
+	}
+	bRaw, errB := bodypkg.GetParamRaw(before, bBlocks[0], p.Channel, cp.ParamID)
+	aRaw, errA := bodypkg.GetParamRaw(after, aBlocks[0], p.Channel, cp.ParamID)
+	if errB != nil || errA != nil {
+		return "", false, "", false
+	}
+	bv, okB := catalogKnobValue(cp, bRaw)
+	av, okA := catalogKnobValue(cp, aRaw)
+	return bv, okB, av, okA
+}
+
+// catalogKnobValue renders one raw word in the catalog row's display units;
+// enums are ordinals and print as integers.
+func catalogKnobValue(p catalog.Param, raw uint16) (string, bool) {
+	v, err := catalog.Decode(p, raw)
+	if err != nil {
+		return "", false
+	}
+	if p.Encoding == catalog.EncEnum {
+		return fmt.Sprintf("%d", int(v)), true
+	}
+	return knobText(v), true
 }
 
 func findBlockOf(b bodypkg.Body, name string) (bodypkg.Block, bool) {
@@ -1757,7 +1820,15 @@ func usage() {
   inspect FILE              имя, CRC, блоки, сцены пресета из файла
   validate FILE             офлайн-валидация .syx
   edit-buffer               прочитать активный рабочий буфер (fn=0x43)
-  probe / listen            сырые пробы и приём кадров
+  probe EID PARAM ORD       послать typed-запись и собрать ответы прибора
+  listen [SECONDS]          слушать кадры прибора (по умолчанию 5 с)
+  params [BLOCK] [--usable] каталог параметров блока (JSON)
+  params read FILE --block B
+                            считанные значения каналов A..D из .syx (raw + display)
+  commands [--surface cli|mcp]
+                            реестр команд CLI и MCP
+  fingerprint FILE --block B [--knobs a,b] --out OUT.syx
+                            офлайн-отпечаток: A=16384, B=32767, чек-лист JSON
 
 Запись (подтверждено на FM3 fw 13.00):
   write FILE [SLOT] [--timings]
@@ -1782,5 +1853,9 @@ func usage() {
   push FILE                 отправить дамп без STORE (диагностика)
   bench pacing              замер пейсинга загрузки буфера (5 кандидатов × 3 прогона)
   trysubs EID PARAM VALUE   перебор sub-action (диагностика)
+  probeparam --block B (--knob K | --param-id N) --channel C (--norm F | --ordinal N) [--reclaim]
+                            адресная проба на слоте 511: PASS или FAIL (exit 1)
+  probeparam --plan FILE.json [--reclaim]
+                            серия проб с правилами остановки (один коннект)
   buildmop ...              сборка пресета (исследовательское)`)
 }

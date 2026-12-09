@@ -35,8 +35,9 @@ func TestDefaultLoadsEmbeddedRegistry(t *testing.T) {
 // command must be added here together with its row (the sync tests compare
 // the same sets against the code).
 var wantCLI = []string{
-	"backup", "bench", "buildmop", "chan", "clone", "create", "diag", "dump",
-	"edit-buffer", "inspect", "listen", "patch", "probe", "push", "restore",
+	"backup", "bench", "buildmop", "chan", "clone", "commands", "create", "diag", "dump",
+	"edit-buffer", "fingerprint", "inspect", "listen", "params", "patch", "probe",
+	"probeparam", "push", "restore",
 	"scene", "setamp", "setparam", "settype", "status", "store", "switch",
 	"trysubs", "validate", "write",
 }

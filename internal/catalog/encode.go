@@ -57,6 +57,17 @@ func Encode(p Param, display float64) (uint16, error) {
 	return 0, fmt.Errorf("UNCALIBRATED_PARAM: %s.%s has encoding %q", p.Block, p.Knob, p.Encoding)
 }
 
+// DisplayUnit returns the unit to print next to a decoded value, or "" when
+// the reference only carries a placeholder. params.json is generated and in
+// this project is not edited by hand, so the placeholders are filtered here.
+func DisplayUnit(unit string) string {
+	switch unit {
+	case "", "numeric", "unverified", "knob_0_10":
+		return ""
+	}
+	return unit
+}
+
 // Decode is the inverse of Encode.
 func Decode(p Param, raw uint16) (float64, error) {
 	x := float64(raw) / FullScale
