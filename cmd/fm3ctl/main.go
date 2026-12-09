@@ -176,63 +176,13 @@ func main() {
 			os.Exit(2)
 		}
 		src := os.Args[2]
-		args := os.Args[3:]
-		var slot = -1
-		ch := 0
-		var outPath string
-		edit := bodypkg.AmpEdit{}
-		num := func(s string) *float64 { var f float64; fmt.Sscanf(s, "%f", &f); return &f }
-		for i := 0; i < len(args); i++ {
-			switch args[i] {
-			case "--slot":
-				i++
-				fmt.Sscanf(args[i], "%d", &slot)
-			case "--ch":
-				i++
-				switch args[i] {
-				case "A", "a":
-					ch = 0
-				case "B", "b":
-					ch = 1
-				case "C", "c":
-					ch = 2
-				case "D", "d":
-					ch = 3
-				}
-			case "--out":
-				i++
-				outPath = args[i]
-			case "--type":
-				i++
-				var t int
-				fmt.Sscanf(args[i], "%d", &t)
-				edit.TypeID = &t
-			case "--drive":
-				i++
-				edit.Drive = num(args[i])
-			case "--bass":
-				i++
-				edit.Bass = num(args[i])
-			case "--mid":
-				i++
-				edit.Mid = num(args[i])
-			case "--treble":
-				i++
-				edit.Treble = num(args[i])
-			case "--master":
-				i++
-				edit.Master = num(args[i])
-			case "--presence":
-				i++
-				edit.Presence = num(args[i])
-			case "--depth":
-				i++
-				edit.Depth = num(args[i])
-			case "--sag":
-				i++
-				edit.Sag = num(args[i])
-			}
+		sa, perr := parseSetampArgs(os.Args[3:])
+		if perr != nil {
+			fmt.Fprintln(os.Stderr, "error:", perr)
+			usage()
+			os.Exit(2)
 		}
+		slot, ch, outPath, edit := sa.slot, sa.ch, sa.outPath, sa.edit
 		edit.Channel = ch
 		if outPath == "" {
 			fail(fmt.Errorf("--out is required"))
@@ -1191,6 +1141,94 @@ type createOpts struct {
 	apply  bool
 }
 
+type setampOpts struct {
+	slot    int // -1: take the slot from the source file
+	ch      int // 0..3 = A..D
+	outPath string
+	edit    bodypkg.AmpEdit
+}
+
+// parseSetampArgs parses the flags after SRC in
+// `setamp SRC.syx [--slot N] [--ch A-D] [--type N] [--drive|--bass|--mid|--treble|
+// --master|--presence|--depth|--sag X] --out DST.syx`. A truncated flag (no value, or the
+// next token is another "--" flag) and unknown tokens are errors; nothing indexes past args.
+// Value syntax stays lenient as before (an unparsable number reads as 0).
+func parseSetampArgs(args []string) (setampOpts, error) {
+	o := setampOpts{slot: -1}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		value := func() (string, error) {
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
+				return "", fmt.Errorf("%s needs a value", a)
+			}
+			i++
+			return args[i], nil
+		}
+		num := func() (*float64, error) {
+			v, err := value()
+			if err != nil {
+				return nil, err
+			}
+			var f float64
+			fmt.Sscanf(v, "%f", &f)
+			return &f, nil
+		}
+		var err error
+		switch a {
+		case "--slot":
+			var v string
+			if v, err = value(); err == nil {
+				fmt.Sscanf(v, "%d", &o.slot)
+			}
+		case "--ch":
+			var v string
+			if v, err = value(); err == nil {
+				switch v {
+				case "A", "a":
+					o.ch = 0
+				case "B", "b":
+					o.ch = 1
+				case "C", "c":
+					o.ch = 2
+				case "D", "d":
+					o.ch = 3
+				}
+			}
+		case "--out":
+			o.outPath, err = value()
+		case "--type":
+			var v string
+			if v, err = value(); err == nil {
+				var t int
+				fmt.Sscanf(v, "%d", &t)
+				o.edit.TypeID = &t
+			}
+		case "--drive":
+			o.edit.Drive, err = num()
+		case "--bass":
+			o.edit.Bass, err = num()
+		case "--mid":
+			o.edit.Mid, err = num()
+		case "--treble":
+			o.edit.Treble, err = num()
+		case "--master":
+			o.edit.Master, err = num()
+		case "--presence":
+			o.edit.Presence, err = num()
+		case "--depth":
+			o.edit.Depth, err = num()
+		case "--sag":
+			o.edit.Sag, err = num()
+		default:
+			err = fmt.Errorf("unknown argument %q", a)
+		}
+		if err != nil {
+			return o, err
+		}
+	}
+	return o, nil
+}
+
 // parseCreateArgs parses `create --from SLOT | --file F --recipe R.json --to SLOT [--apply]`.
 // Syntax problems are returned as errors; range checks live in cmdCreate.
 func parseCreateArgs(args []string) (createOpts, error) {
@@ -1728,9 +1766,9 @@ func usage() {
   setparam EID PARAM VALUE  непрерывная ручка (float32 display/10)
   settype EID TYPE          тип модели блока
   scene N / chan EID CH     сцена и канал блока
-  backup DIR [--slots A-B] [--resume]
+  backup DIR [--slots A-B] [--resume] [--reclaim]
                             сохранить слоты в каталог + manifest.json
-  restore DIR [--slots A-B] [--apply]
+  restore DIR [--slots A-B] [--apply] [--reclaim]
                             восстановить из бэкапа (по умолчанию dry-run)
   push FILE                 отправить дамп без STORE (диагностика)
   bench pacing              замер пейсинга загрузки буфера (5 кандидатов × 3 прогона)

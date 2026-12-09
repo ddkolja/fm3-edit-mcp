@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	backuppkg "github.com/nikolai/fm3-edit-mcp/internal/backup"
 	"github.com/nikolai/fm3-edit-mcp/internal/patch"
@@ -16,26 +17,49 @@ import (
 // Backup/restore of preset slots: flags and printing only — the engine lives in
 // internal/backup so the MCP server can reuse it.
 
-// cmdBackup implements: fm3ctl backup DIR [--slots A-B] [--resume]
-func cmdBackup(args []string) {
-	dir := ""
-	slots := ""
-	resume := false
+type backupOpts struct {
+	dir     string
+	slots   string
+	resume  bool
+	reclaim bool // --reclaim; the port takeover itself is read from os.Args by reclaimRequested
+}
+
+// parseBackupArgs parses `backup DIR [--slots A-B] [--resume] [--reclaim]`; flags
+// and the DIR positional may come in any order. A token starting with "--" is
+// always a flag, never the DIR.
+func parseBackupArgs(args []string) (backupOpts, error) {
+	var o backupOpts
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
+		switch a := args[i]; a {
 		case "--slots":
-			i++
-			if i < len(args) {
-				slots = args[i]
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
+				return o, errors.New("--slots needs a value")
 			}
+			i++
+			o.slots = args[i]
 		case "--resume":
-			resume = true
+			o.resume = true
+		case "--reclaim":
+			o.reclaim = true
 		default:
-			dir = args[i]
+			if strings.HasPrefix(a, "--") {
+				return o, fmt.Errorf("unknown argument %q", a)
+			}
+			o.dir = a
 		}
 	}
-	if dir == "" {
-		fmt.Fprintln(os.Stderr, "usage: fm3ctl backup DIR [--slots A-B] [--resume]")
+	return o, nil
+}
+
+// cmdBackup implements: fm3ctl backup DIR [--slots A-B] [--resume] [--reclaim]
+func cmdBackup(args []string) {
+	o, perr := parseBackupArgs(args)
+	if perr != nil {
+		fmt.Fprintln(os.Stderr, "error:", perr)
+	}
+	dir, slots, resume := o.dir, o.slots, o.resume
+	if perr != nil || dir == "" {
+		fmt.Fprintln(os.Stderr, "usage: fm3ctl backup DIR [--slots A-B] [--resume] [--reclaim]")
 		os.Exit(2)
 	}
 	from, to, err := backuppkg.ParseSlotRange(slots)
@@ -67,29 +91,52 @@ func cmdBackup(args []string) {
 	}
 }
 
-// cmdRestore implements: fm3ctl restore DIR [--slots A-B] [--apply]
+type restoreOpts struct {
+	dir     string
+	slots   string
+	apply   bool
+	reclaim bool // --reclaim; the port takeover itself is read from os.Args by reclaimRequested
+}
+
+// parseRestoreArgs parses `restore DIR [--slots A-B] [--apply] [--reclaim]`; flags
+// and the DIR positional may come in any order. A token starting with "--" is
+// always a flag, never the DIR (--apply is destructive, so a misread DIR matters).
+func parseRestoreArgs(args []string) (restoreOpts, error) {
+	var o restoreOpts
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; a {
+		case "--slots":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
+				return o, errors.New("--slots needs a value")
+			}
+			i++
+			o.slots = args[i]
+		case "--apply":
+			o.apply = true
+		case "--reclaim":
+			o.reclaim = true
+		default:
+			if strings.HasPrefix(a, "--") {
+				return o, fmt.Errorf("unknown argument %q", a)
+			}
+			o.dir = a
+		}
+	}
+	return o, nil
+}
+
+// cmdRestore implements: fm3ctl restore DIR [--slots A-B] [--apply] [--reclaim]
 // Dry-run by default: prints what would change. With --apply it first backs up
 // the slots it is about to overwrite (DIR/pre-restore-<ts>), then loads, stores
 // and verifies every slot by readback.
 func cmdRestore(args []string) {
-	dir := ""
-	slots := ""
-	apply := false
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--slots":
-			i++
-			if i < len(args) {
-				slots = args[i]
-			}
-		case "--apply":
-			apply = true
-		default:
-			dir = args[i]
-		}
+	o, perr := parseRestoreArgs(args)
+	if perr != nil {
+		fmt.Fprintln(os.Stderr, "error:", perr)
 	}
-	if dir == "" {
-		fmt.Fprintln(os.Stderr, "usage: fm3ctl restore DIR [--slots A-B] [--apply]")
+	dir, slots, apply := o.dir, o.slots, o.apply
+	if perr != nil || dir == "" {
+		fmt.Fprintln(os.Stderr, "usage: fm3ctl restore DIR [--slots A-B] [--apply] [--reclaim]")
 		os.Exit(2)
 	}
 	from, to, err := backuppkg.ParseSlotRange(slots)
