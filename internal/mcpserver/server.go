@@ -401,6 +401,14 @@ func (a *App) Register(s *mcp.Server) {
 			copy(out, a.history)
 			return nil, HistoryOut{Events: out, Count: len(out)}, nil
 		})
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_list_params",
+		Description: "Offline parameter catalog (no device): rows with block, knob, param_id, symbol, label, encoding, display range and status. Filter by block and to rows writable by name (usable_only)."},
+		a.listParams)
+
+	mcp.AddTool(s, &mcp.Tool{Name: "fm3_list_commands",
+		Description: "Offline command registry (no device): every CLI and MCP command with args, device/write flags, status and summary. Filter by surface cli|mcp."},
+		a.listCommands)
 }
 
 // ── fm3_apply_recipe ───────────────────────────────────────────────────────

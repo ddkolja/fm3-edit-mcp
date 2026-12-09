@@ -369,6 +369,24 @@
       "writes": false,
       "status": "offline",
       "summary": "List recent tool invocations with their outcome."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_list_params",
+      "args": "{block?, usable_only?}",
+      "device": false,
+      "writes": false,
+      "status": "offline",
+      "summary": "List parameter catalog rows (block, knob, param_id, encoding, status); optional block filter and usable-only filter."
+    },
+    {
+      "surface": "mcp",
+      "name": "fm3_list_commands",
+      "args": "{surface?}",
+      "device": false,
+      "writes": false,
+      "status": "offline",
+      "summary": "List registered CLI and MCP commands with args, device/write flags and status."
     }
   ]
 }

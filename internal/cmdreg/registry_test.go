@@ -45,8 +45,8 @@ var wantMCP = []string{
 	"fm3_apply_recipe", "fm3_backup_preset", "fm3_backup_slots", "fm3_connect",
 	"fm3_create_from_donor", "fm3_diagnostics", "fm3_disconnect", "fm3_export_syx",
 	"fm3_get_connection_status", "fm3_get_device_info", "fm3_get_operation_history",
-	"fm3_prepare_save", "fm3_read_stored_preset", "fm3_restore_slots",
-	"fm3_save_preset", "fm3_validate_syx",
+	"fm3_list_commands", "fm3_list_params", "fm3_prepare_save", "fm3_read_stored_preset",
+	"fm3_restore_slots", "fm3_save_preset", "fm3_validate_syx",
 }
 
 func TestDefaultIsCached(t *testing.T) {
