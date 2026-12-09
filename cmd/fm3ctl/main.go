@@ -1507,12 +1507,21 @@ func diffRecipeFields(before, after []byte, rec recipe.Recipe, nameBefore, nameA
 		add(pre+"master", knobText(b.Master), knobText(a.Master))
 	}
 	for _, p := range rec.Params {
-		bv, okB := paramWord(before, bBody, p.Block, p.Channel, p.Index)
-		av, okA := paramWord(after, aBody, p.Block, p.Channel, p.Index)
+		// Knob-addressed params exist only in the MCP diff vocabulary for now;
+		// this CLI listing still speaks the legacy index form.
+		if p.Knob != "" {
+			continue
+		}
+		index := 0
+		if p.Index != nil {
+			index = *p.Index
+		}
+		bv, okB := paramWord(before, bBody, p.Block, p.Channel, index)
+		av, okA := paramWord(after, aBody, p.Block, p.Channel, index)
 		if !okB || !okA {
 			continue
 		}
-		add(fmt.Sprintf("params[%s:%d]", p.Block, p.Index), knobText(bv), knobText(av))
+		add(fmt.Sprintf("params[%s:%d]", p.Block, index), knobText(bv), knobText(av))
 	}
 	for _, sc := range rec.Scenes {
 		for block := range sc.Channels {

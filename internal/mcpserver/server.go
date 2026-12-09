@@ -22,6 +22,7 @@ import (
 
 	"github.com/nikolai/fm3-edit-mcp/internal/backup"
 	"github.com/nikolai/fm3-edit-mcp/internal/body"
+	"github.com/nikolai/fm3-edit-mcp/internal/catalog"
 	"github.com/nikolai/fm3-edit-mcp/internal/device"
 	"github.com/nikolai/fm3-edit-mcp/internal/patch"
 	"github.com/nikolai/fm3-edit-mcp/internal/preset"
@@ -412,7 +413,8 @@ func (a *App) Register(s *mcp.Server) {
 //	name                          preset name
 //	amp.channel<N>.type           amp block, channel 0..3, catalog type name
 //	amp.channel<N>.<knob>         drive | bass | mid | treble | presence | master
-//	params[<Block>:<index>]       one parameter word of a block channel
+//	params[<Block>:<index>]      one parameter word of a block channel (legacy index)
+//	params[<Block>.<knob>]       one catalog-addressed knob of a block channel
 //	scene[<n>].channel[<Block>]   scene channel assignment (A..D)
 //	scene[<n>].bypass[<Block>]    scene bypass flag (true/false)
 
@@ -731,12 +733,24 @@ func diffRecipe(before, after []byte, rec recipe.Recipe, nameBefore, nameAfter s
 		add(pre+"master", knob(b.Master), knob(a.Master))
 	}
 	for _, p := range rec.Params {
-		bv, okB := blockParam(before, bBody, p.Block, p.Channel, p.Index)
-		av, okA := blockParam(after, aBody, p.Block, p.Channel, p.Index)
+		if p.Knob != "" {
+			bv, okB, av, okA := catalogKnobDiff(before, after, p)
+			if !okB || !okA {
+				continue
+			}
+			add(fmt.Sprintf("params[%s.%s]", p.Block, p.Knob), bv, av)
+			continue
+		}
+		index := 0
+		if p.Index != nil {
+			index = *p.Index
+		}
+		bv, okB := blockParam(before, bBody, p.Block, p.Channel, index)
+		av, okA := blockParam(after, aBody, p.Block, p.Channel, index)
 		if !okB || !okA {
 			continue
 		}
-		add(fmt.Sprintf("params[%s:%d]", p.Block, p.Index), knob(bv), knob(av))
+		add(fmt.Sprintf("params[%s:%d]", p.Block, index), knob(bv), knob(av))
 	}
 	for _, s := range rec.Scenes {
 		for block := range s.Channels {
@@ -789,6 +803,49 @@ func blockParam(bodyBytes []byte, b body.Body, name string, ch, index int) (floa
 	}
 	v := int(bodyBytes[off]) | int(bodyBytes[off+1])<<8
 	return float64(v) / 65535.0 * 10.0, true
+}
+
+// catalogKnobDiff reads one knob-addressed param out of the before and after
+// bodies and renders both in the catalog row's display units.
+func catalogKnobDiff(before, after []byte, p recipe.ParamSpec) (string, bool, string, bool) {
+	cat, err := catalog.Default()
+	if err != nil {
+		return "", false, "", false
+	}
+	cp, err := cat.Lookup(p.Block, p.Knob)
+	if err != nil {
+		return "", false, "", false
+	}
+	cb, ok := cat.Block(p.Block)
+	if !ok {
+		return "", false, "", false
+	}
+	bBlocks := body.FindBlocks(before, cb.Cols)
+	aBlocks := body.FindBlocks(after, cb.Cols)
+	if len(bBlocks) != 1 || len(aBlocks) != 1 {
+		return "", false, "", false
+	}
+	bRaw, errB := body.GetParamRaw(before, bBlocks[0], p.Channel, cp.ParamID)
+	aRaw, errA := body.GetParamRaw(after, aBlocks[0], p.Channel, cp.ParamID)
+	if errB != nil || errA != nil {
+		return "", false, "", false
+	}
+	bv, okB := catalogKnobValue(cp, bRaw)
+	av, okA := catalogKnobValue(cp, aRaw)
+	return bv, okB, av, okA
+}
+
+// catalogKnobValue renders one raw word in the catalog row's display units;
+// enums are ordinals and print as integers.
+func catalogKnobValue(p catalog.Param, raw uint16) (string, bool) {
+	v, err := catalog.Decode(p, raw)
+	if err != nil {
+		return "", false
+	}
+	if p.Encoding == catalog.EncEnum {
+		return fmt.Sprintf("%d", int(v)), true
+	}
+	return knob(v), true
 }
 
 func sceneChannel(b body.Body, name string, scene int) string {

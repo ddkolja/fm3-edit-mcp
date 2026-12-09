@@ -2,11 +2,13 @@ package mcpserver
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/nikolai/fm3-edit-mcp/internal/body"
+	"github.com/nikolai/fm3-edit-mcp/internal/catalog"
 	"github.com/nikolai/fm3-edit-mcp/internal/emulator"
 	"github.com/nikolai/fm3-edit-mcp/internal/preset"
 	"github.com/nikolai/fm3-edit-mcp/internal/recipe"
@@ -212,6 +214,77 @@ func TestApplyRecipeRejectsBadInput(t *testing.T) {
 	got, ok := link.Slot(targetSlot)
 	if !ok || !bytes.Equal(got, seed) {
 		t.Fatal("a rejected recipe modified the stored slot")
+	}
+}
+
+// TestApplyRecipeKnobDiff covers a catalog-addressed param end to end: the diff
+// must name params[Drive.drive] and report both sides in the row's units.
+func TestApplyRecipeKnobDiff(t *testing.T) {
+	app, link, seed := seedRecipeApp(t)
+
+	seedBody := rawOf(t, seededPreset).Body
+	blocks := body.FindBlocks(seedBody, []int{44})
+	if len(blocks) != 1 {
+		t.Fatalf("seed preset has %d Drive blocks, want 1", len(blocks))
+	}
+	curRaw, err := body.GetParamRaw(seedBody, blocks[0], 0, 1)
+	if err != nil {
+		t.Fatalf("read Drive.drive: %v", err)
+	}
+	cat, err := catalog.Default()
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	row, err := cat.Lookup("Drive", "drive")
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	cur, err := catalog.Decode(row, curRaw)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	before := fmt.Sprintf("%.2f", cur)
+	want := 6.5
+	if before == fmt.Sprintf("%.2f", want) {
+		want = 4.0
+	}
+
+	dry := true
+	out, err := app.ApplyRecipe(ApplyRecipeIn{
+		Slot:   targetSlot,
+		DryRun: &dry,
+		Recipe: recipe.Recipe{
+			Params: []recipe.ParamSpec{{Block: "Drive", Channel: 0, Knob: "drive", Value: want}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("apply recipe: %v", err)
+	}
+	if !containsField(out.ChangedFields, "params[Drive.drive]") {
+		t.Fatalf("changed_fields %v lacks params[Drive.drive]", out.ChangedFields)
+	}
+	found := false
+	for _, c := range out.Changes {
+		if c.Field != "params[Drive.drive]" {
+			continue
+		}
+		found = true
+		if c.Before != before {
+			t.Fatalf("before = %q, want %q", c.Before, before)
+		}
+		if c.After != fmt.Sprintf("%.2f", want) {
+			t.Fatalf("after = %q, want %.2f", c.After, want)
+		}
+	}
+	if !found {
+		t.Fatal("params[Drive.drive] missing from changes")
+	}
+	if n := link.StoreCalls(); n != 0 {
+		t.Fatalf("dry run sent %d STORE frame(s)", n)
+	}
+	got, ok := link.Slot(targetSlot)
+	if !ok || !bytes.Equal(got, seed) {
+		t.Fatal("dry run modified the stored slot bytes")
 	}
 }
 

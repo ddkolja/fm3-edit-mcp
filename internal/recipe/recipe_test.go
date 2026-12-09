@@ -57,7 +57,7 @@ func TestParseValid(t *testing.T) {
 					t.Fatalf("Params = %+v", r.Params)
 				}
 				p := r.Params[0]
-				if p.Block != "Drive" || p.Channel != 1 || p.Index != 2 || p.Value != 10 {
+				if p.Block != "Drive" || p.Channel != 1 || p.Index == nil || *p.Index != 2 || p.Knob != "" || p.Value != 10 {
 					t.Fatalf("param = %+v", p)
 				}
 				if len(r.Scenes) != 1 {
@@ -66,6 +66,23 @@ func TestParseValid(t *testing.T) {
 				s := r.Scenes[0]
 				if s.Scene != 1 || s.Channels["Amp"] != "B" || !s.Bypass["Reverb"] {
 					t.Fatalf("scene = %+v", s)
+				}
+			},
+		},
+		{
+			name: "knob param",
+			json: `{"params":[{"block":"Delay","channel":0,"knob":"time","value":250},{"block":"Drive","channel":1,"index":2,"value":8}]}`,
+			check: func(t *testing.T, r Recipe) {
+				if len(r.Params) != 2 {
+					t.Fatalf("Params = %+v", r.Params)
+				}
+				k := r.Params[0]
+				if k.Block != "Delay" || k.Knob != "time" || k.Index != nil || k.Value != 250 {
+					t.Fatalf("knob param = %+v (a knob value is in row units, never 0..10)", k)
+				}
+				i := r.Params[1]
+				if i.Knob != "" || i.Index == nil || *i.Index != 2 {
+					t.Fatalf("index param = %+v", i)
 				}
 			},
 		},
@@ -105,6 +122,7 @@ func TestParseRejects(t *testing.T) {
 		{"amp channel out of range", `{"amp":{"channel":4}}`, "channel must be 0..3"},
 		{"amp value out of range", `{"amp":{"channel":0,"drive":11}}`, "value must be 0..10"},
 		{"negative index", `{"params":[{"block":"Amp","index":-1,"value":5}]}`, "parameter index must be >= 0"},
+		{"index and knob", `{"params":[{"block":"Drive","channel":0,"index":1,"knob":"drive","value":5}]}`, "AMBIGUOUS_PARAM"},
 		{"bad channel letter", `{"scenes":[{"scene":0,"channels":{"Amp":"E"}}]}`, "channel must be A..D"},
 		{"unknown field", `{"nope":1}`, "unknown field"},
 		{"unknown nested field", `{"amp":{"channel":0,"gain":3}}`, "unknown field"},

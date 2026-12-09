@@ -36,11 +36,15 @@ type AmpSpec struct {
 	Master   *float64 `json:"master,omitempty"`
 }
 
-// ParamSpec sets one parameter word of a block channel.
+// ParamSpec sets one parameter word of a block channel. A param is addressed
+// either by the legacy body index or by a catalog knob name; Index == nil and
+// Knob == "" keeps the legacy default of index 0. A knob value is in the
+// catalog row's display units (ms, %, 0..10, ordinal), not necessarily 0..10.
 type ParamSpec struct {
 	Block   string  `json:"block"`
 	Channel int     `json:"channel"`
-	Index   int     `json:"index"`
+	Index   *int    `json:"index,omitempty"`
+	Knob    string  `json:"knob,omitempty"`
 	Value   float64 `json:"value"`
 }
 
@@ -102,7 +106,19 @@ func validate(rec Recipe) error {
 		if err := checkChannel(p.Channel); err != nil {
 			return err
 		}
-		if p.Index < 0 {
+		if p.Index != nil && p.Knob != "" {
+			return fmt.Errorf("AMBIGUOUS_PARAM: %s.%s carries both an index and a knob", p.Block, p.Knob)
+		}
+		// A knob value is in the row's display units, so it is range-checked
+		// against the catalog at Apply time, not against 0..10 here.
+		if p.Knob != "" {
+			continue
+		}
+		index := 0
+		if p.Index != nil {
+			index = *p.Index
+		}
+		if index < 0 {
 			return errors.New("parameter index must be >= 0")
 		}
 		if p.Value < 0 || p.Value > 10 {
