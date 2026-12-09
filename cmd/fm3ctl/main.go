@@ -439,11 +439,21 @@ func main() {
 			time.Sleep(500 * time.Millisecond)
 			_ = s.SendRaw(device.BuildParamFrameRaw(sub, uint16(eff), uint16(par), f5))
 			time.Sleep(600 * time.Millisecond)
+			// The buffer the unit holds after the param frame is the canonical
+			// image STORE will commit; poll the slot for it instead of sleeping.
+			wantBuf, werr := readEditBufferProbe(s, bufProbeTimeout, bufPollAttempts)
+			if werr != nil {
+				results = append(results, cmap{"sub": fmt.Sprintf("0x%02X", sub), "error": "read edit buffer before STORE: " + werr.Error(), "matched": false})
+				continue
+			}
 			_ = s.SendRaw(device.BuildStorePreset(199))
-			time.Sleep(900 * time.Millisecond)
+			matched, merr := backuppkg.WaitStoredMatch(s, 199, wantBuf.raw, storePollTimeout)
 			d, err := s.RequestStoredDump(199, 3*time.Second)
 			if d == nil || d.Footer.Payload == nil {
-				results = append(results, cmap{"sub": fmt.Sprintf("0x%02X", sub), "error": fmt.Sprint(err)})
+				if err == nil {
+					err = merr
+				}
+				results = append(results, cmap{"sub": fmt.Sprintf("0x%02X", sub), "error": fmt.Sprint(err), "matched": matched})
 				continue
 			}
 			chs := make([][]byte, 0, len(d.Chunks))
@@ -452,7 +462,7 @@ func main() {
 			}
 			dec, derr := patchpkg.DecodeRawPatch(chs)
 			if derr != nil {
-				results = append(results, cmap{"sub": fmt.Sprintf("0x%02X", sub), "decode_error": derr.Error()})
+				results = append(results, cmap{"sub": fmt.Sprintf("0x%02X", sub), "decode_error": derr.Error(), "matched": matched})
 				continue
 			}
 			bd := bodypkg.Decode(dec.Body)
@@ -462,7 +472,12 @@ func main() {
 					drive = b.Channels["A"].Drive
 				}
 			}
-			results = append(results, cmap{"sub": fmt.Sprintf("0x%02X", sub), "amp_drive_chA": drive})
+			if !matched {
+				// Slot 199 never took the buffer: drive would be a stale value.
+				results = append(results, cmap{"sub": fmt.Sprintf("0x%02X", sub), "matched": false, "error": "STORE_NOT_COMMITTED: slot did not match the edit buffer"})
+				continue
+			}
+			results = append(results, cmap{"sub": fmt.Sprintf("0x%02X", sub), "amp_drive_chA": drive, "matched": true})
 		}
 		out(cmap{"effect": eff, "param": par, "value": val, "results": results})
 	case "probe":
@@ -645,8 +660,20 @@ func main() {
 		if err := s.SendRaw(device.BuildSwitchPreset(slot)); err != nil {
 			fail(err)
 		}
-		time.Sleep(900 * time.Millisecond)
-		out(cmap{"switched_to": slot})
+		// Confirm by readback instead of sleeping: the edit buffer must come to
+		// hold the target slot's body. Byte equality is not the contract — the
+		// unit may re-encode on load.
+		confirmed, confirmMs, cerr := confirmSwitch(s, slot, switchConfirmCeiling)
+		res := cmap{"switched_to": slot, "confirmed": confirmed, "confirm_ms": confirmMs}
+		if !confirmed {
+			res["error"] = fmt.Sprintf("SWITCH_UNCONFIRMED: edit buffer did not take the body of slot %d within %s", slot, switchConfirmCeiling)
+			if cerr != nil {
+				res["error"] = fmt.Sprintf("%v (last read error: %v)", res["error"], cerr)
+			}
+			out(res)
+			os.Exit(1)
+		}
+		out(res)
 	case "store":
 		if len(os.Args) < 3 {
 			usage()
@@ -656,13 +683,30 @@ func main() {
 		fmt.Sscanf(os.Args[2], "%d", &slot)
 		s := connect(log)
 		defer s.Close()
+		// The edit buffer is what STORE commits; read it once before STORE and
+		// poll the slot for exactly those bytes instead of sleeping.
+		wantBuf, err := readEditBufferProbe(s, bufProbeTimeout, bufPollAttempts)
+		if err != nil {
+			fail(fmt.Errorf("read edit buffer before STORE: %w", err))
+		}
 		payload := []byte{0x26, 0, 0, 0, 0, 0, byte(slot & 0x7F), byte((slot >> 7) & 0x7F), 0, 0, 0, 0, 0, 0, 0}
 		if err := s.Send(0x01, payload); err != nil {
 			fail(err)
 		}
-		time.Sleep(900 * time.Millisecond)
-		d, err := s.RequestStoredDump(slot, 3*time.Second)
 		res := cmap{"stored_slot": slot}
+		matched, merr := backuppkg.WaitStoredMatch(s, slot, wantBuf.raw, storePollTimeout)
+		res["matched"] = matched
+		if !matched {
+			res["read_back"] = false
+			if merr != nil {
+				res["error"] = fmt.Sprintf("STORE_NOT_COMMITTED: poll error after %s: %v", storePollTimeout, merr)
+			} else {
+				res["error"] = fmt.Sprintf("STORE_NOT_COMMITTED: slot did not match the edit buffer within %s", storePollTimeout)
+			}
+			out(res)
+			os.Exit(1)
+		}
+		d, err := s.RequestStoredDump(slot, 3*time.Second)
 		if d == nil || d.Footer.Payload == nil {
 			res["read_back"] = false
 			res["error"] = fmt.Sprint(err)
@@ -703,17 +747,35 @@ func main() {
 		if err != nil {
 			fail(err)
 		}
-		time.Sleep(500 * time.Millisecond)
+		// The unit re-encodes every loaded image, so wait for the buffer to
+		// settle and take the unit's own bytes as the expected image.
+		settled, _, serr := waitBufStable(s, bufPollAttempts, bufProbeTimeout)
+		if serr != nil {
+			fail(fmt.Errorf("read edit buffer after load: %w", serr))
+		}
+		wantRaw := settled.raw
 		storePayload := []byte{0x26, 0, 0, 0, 0, 0, byte(dst & 0x7F), byte((dst >> 7) & 0x7F), 0, 0, 0, 0, 0, 0, 0}
 		if err := s.Send(0x01, storePayload); err != nil {
 			fail(err)
 		}
-		time.Sleep(900 * time.Millisecond)
-		d, err := s.RequestStoredDump(dst, 3*time.Second)
 		res := cmap{"written_bytes": n, "target_slot": dst, "source": srcPath, "store_sent": true}
+		matched, merr := backuppkg.WaitStoredMatch(s, dst, wantRaw, storePollTimeout)
+		res["matched"] = matched
+		// On a mismatch the dump and compares still run so the operator sees
+		// what actually landed; the exit status is non-zero at the end.
+		if !matched {
+			if merr != nil {
+				res["error"] = fmt.Sprintf("STORE_NOT_COMMITTED: poll error after %s: %v", storePollTimeout, merr)
+			} else {
+				res["error"] = fmt.Sprintf("STORE_NOT_COMMITTED: slot did not match the edit buffer within %s", storePollTimeout)
+			}
+		}
+		d, err := s.RequestStoredDump(dst, 3*time.Second)
 		if d == nil || d.Footer.Payload == nil {
 			res["read_back"] = false
-			res["error"] = fmt.Sprint(err)
+			if matched {
+				res["error"] = fmt.Sprint(err)
+			}
 			out(res)
 			os.Exit(1)
 		}
@@ -731,9 +793,12 @@ func main() {
 		res["read_back"] = true
 		res["name"] = nm
 		res["crc_valid"] = gp.CRCValid
-		res["raw_equal"] = string(gp.RawPatch) == string(dec.RawPatch)
+		res["raw_equal"] = string(gp.RawPatch) == string(wantRaw)
 		res["body_equal"] = string(gp.Body) == string(dec.Body)
 		out(res)
+		if !matched {
+			os.Exit(1)
+		}
 	case "edit-buffer":
 		s := connect(log)
 		defer s.Close()
@@ -822,10 +887,7 @@ func writeSlot(s *device.Session, slot int, dump, wantRaw []byte, wantChunks [][
 		fail(err)
 	}
 	res["store_sent"] = true
-	// Poll the slot instead of sleeping blindly after STORE. Measured on this
-	// unit: after a STORE the FM3 ignores sysex for ~1.4-2.3 s while it writes
-	// flash, so the poll window must cover that; a 1.5 s cap timed out.
-	const storePollTimeout = 3 * time.Second
+	// Poll the slot instead of sleeping blindly after STORE (window: storePollTimeout).
 	stored, err := backuppkg.WaitStoredMatch(s, slot, wantRaw, storePollTimeout)
 	if tw.timings() {
 		res["store_ms"] = time.Since(storeStart).Milliseconds()
@@ -892,7 +954,80 @@ const (
 	// ~4.5 s instead of the old 4 s-per-read loop that could reach minutes.
 	bufPollTimeout  = 1500 * time.Millisecond
 	bufPollAttempts = 3
+
+	// Every post-STORE wait (write, store, clone, trysubs) polls the slot for
+	// this long. Measured: the unit ignores sysex for ~1.4-2.3 s while it
+	// writes flash, so the window must cover that.
+	storePollTimeout = 3 * time.Second
+
+	// `switch` confirms by polling the edit buffer every switchConfirmStep for
+	// at most switchConfirmCeiling.
+	switchConfirmStep    = 150 * time.Millisecond
+	switchConfirmCeiling = 3 * time.Second
 )
+
+// confirmSwitch waits until the edit buffer's decoded body equals the decoded
+// body of the stored slot, i.e. the unit has loaded that preset. Raw bytes are
+// not compared: the unit may re-encode on load. It returns whether the switch
+// was confirmed, how long it took, and the last error if one explains a failure.
+//
+// The ceiling bounds when a new read may START; every read gets the full
+// bufPollTimeout budget so a shrinking ceiling never abandons a dump
+// mid-stream (abandoned reads leave frames in flight). Worst case the call
+// overruns the ceiling by one read budget.
+func confirmSwitch(s *device.Session, slot int, ceiling time.Duration) (bool, int64, error) {
+	start := time.Now()
+	deadline := start.Add(ceiling)
+	elapsed := func() int64 { return time.Since(start).Milliseconds() }
+	pause := func() {
+		p := time.Until(deadline)
+		if p > switchConfirmStep {
+			p = switchConfirmStep
+		}
+		if p > 0 {
+			time.Sleep(p)
+		}
+	}
+	var lastErr error
+	// The target body comes from the slot, read once (retried only while the
+	// unit is still busy and no usable dump has come back).
+	var wantBody []byte
+	haveWant := false
+	for !haveWant {
+		if !time.Now().Before(deadline) {
+			return false, elapsed(), lastErr
+		}
+		d, err := s.RequestStoredDump(slot, bufPollTimeout)
+		if err == nil && d != nil && d.Footer.Payload != nil && len(d.Chunks) > 0 {
+			dec, derr := patchpkg.DecodeRawPatch(dumpChunkPayloads(d))
+			if derr != nil {
+				return false, elapsed(), derr
+			}
+			if len(dec.Body) == 0 {
+				return false, elapsed(), fmt.Errorf("slot %d decoded to an empty body; nothing to compare", slot)
+			}
+			wantBody, haveWant = dec.Body, true
+			continue
+		}
+		if err == nil {
+			err = device.ErrIncompleteDump
+		}
+		lastErr = err
+		pause()
+	}
+	for time.Now().Before(deadline) {
+		p, err := readEditBufferProbe(s, bufPollTimeout, 1)
+		if err != nil {
+			lastErr = err
+		} else if string(p.body) == string(wantBody) {
+			return true, elapsed(), nil
+		} else {
+			lastErr = nil
+		}
+		pause()
+	}
+	return false, elapsed(), lastErr
+}
 
 // writeClock stamps sequential phases of one `write` into res. A nil or
 // disabled clock is a no-op, so `create --apply` shares the code path.
@@ -949,9 +1084,11 @@ func (c *writeClock) total(res cmap) {
 }
 
 // editBufferProbe is one read of the edit buffer decoded both ways: the raw
-// patch bytes and the hash of the chunk payloads it was decoded from.
+// patch bytes, the decoded body, and the hash of the chunk payloads it was
+// decoded from.
 type editBufferProbe struct {
 	raw  []byte
+	body []byte
 	hash string
 }
 
@@ -974,7 +1111,7 @@ func readEditBufferProbe(s *device.Session, timeout time.Duration, attempts int)
 			for _, c := range d.Chunks {
 				h.Write(c.Payload)
 			}
-			return editBufferProbe{raw: dec.RawPatch, hash: hex.EncodeToString(h.Sum(nil))}, nil
+			return editBufferProbe{raw: dec.RawPatch, body: dec.Body, hash: hex.EncodeToString(h.Sum(nil))}, nil
 		}
 		if err == nil {
 			err = device.ErrIncompleteDump
