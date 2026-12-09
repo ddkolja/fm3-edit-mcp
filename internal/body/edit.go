@@ -1,6 +1,16 @@
 package body
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// Scene name table: eight fixed cells at the very head of the decompressed body.
+const (
+	SceneNamesBase = 0x04
+	SceneNameCell  = 32
+)
 
 // ErrBlockNotFound is returned when the requested block is absent from the body.
 var ErrBlockNotFound = errors.New("BLOCK_NOT_FOUND: no such block in this preset")
@@ -130,6 +140,57 @@ func SetSceneChannel(d []byte, blockName string, scene int, channel int) error {
 		return nil
 	}
 	return ErrBlockNotFound
+}
+
+// SetSceneName writes the display name of scene index (0..7). The name table
+// lives at the head of the body: eight fixed 32-byte cells from SceneNamesBase,
+// ASCII, padded with spaces and closed by a NUL terminator. Long names are an
+// error rather than a silent truncation, because the device keeps 31 visible
+// characters and a shortened name would no longer match the recipe.
+func SetSceneName(d []byte, scene int, name string) error {
+	if scene < 0 || scene > 7 {
+		return errors.New("scene must be 0..7")
+	}
+	if len(name) > 31 {
+		return fmt.Errorf("scene name %q too long (max 31 characters)", name)
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] > 0x7e {
+			return fmt.Errorf("scene name %q is not printable ASCII", name)
+		}
+	}
+	off := SceneNamesBase + scene*SceneNameCell
+	if off+SceneNameCell > len(d) {
+		return errors.New("BODY_TOO_SHORT: no room for the scene name table")
+	}
+	cell := d[off : off+SceneNameCell]
+	for i := range cell {
+		cell[i] = ' '
+	}
+	copy(cell, name)
+	cell[len(name)] = 0
+	return nil
+}
+
+// SceneName reads back the display name of scene index (0..7) from the same
+// fixed cells SetSceneName writes.
+func SceneName(d []byte, scene int) (string, error) {
+	if scene < 0 || scene > 7 {
+		return "", errors.New("scene must be 0..7")
+	}
+	off := SceneNamesBase + scene*SceneNameCell
+	if off+SceneNameCell > len(d) {
+		return "", errors.New("BODY_TOO_SHORT: no room for the scene name table")
+	}
+	cell := d[off : off+SceneNameCell]
+	end := len(cell)
+	for i, b := range cell {
+		if b == 0 {
+			end = i
+			break
+		}
+	}
+	return strings.TrimRight(string(cell[:end]), " "), nil
 }
 
 // SetSceneBypass sets the bypass flag of scene index (0..7) for a block.

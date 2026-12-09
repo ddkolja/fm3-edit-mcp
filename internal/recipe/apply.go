@@ -69,6 +69,11 @@ func Apply(rawPatch []byte, r Recipe) ([]byte, error) {
 	}
 
 	for _, s := range r.Scenes {
+		if s.Name != "" {
+			if err := body.SetSceneName(d, s.Scene, s.Name); err != nil {
+				return nil, fmt.Errorf("scene %d name: %w", s.Scene, err)
+			}
+		}
 		for block, letter := range s.Channels {
 			if len(letter) != 1 {
 				return nil, fmt.Errorf("scene %d block %s: channel %q must be A..D", s.Scene, block, letter)

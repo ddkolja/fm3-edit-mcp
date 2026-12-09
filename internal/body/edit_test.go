@@ -172,3 +172,40 @@ func TestTypeIDMisses(t *testing.T) {
 		}
 	}
 }
+
+func TestSetSceneNameWritesPaddedCell(t *testing.T) {
+	d := loadFixtureBody(t)
+	if err := SetSceneName(d, 2, "Battery (Rhy)"); err != nil {
+		t.Fatalf("SetSceneName: %v", err)
+	}
+	cell := d[SceneNamesBase+2*SceneNameCell : SceneNamesBase+3*SceneNameCell]
+	if got := string(cell[:13]); got != "Battery (Rhy)" {
+		t.Fatalf("cell starts with %q, want %q", got, "Battery (Rhy)")
+	}
+	if cell[13] != 0 {
+		t.Fatalf("byte 13 = %#x, want NUL terminator", cell[13])
+	}
+	for i := 14; i < SceneNameCell; i++ {
+		if cell[i] != ' ' {
+			t.Fatalf("byte %d = %#x, want space padding", i, cell[i])
+		}
+	}
+	// Neighbouring cells stay intact.
+	if string(d[SceneNamesBase:SceneNamesBase+3]) != "Rhy" {
+		t.Fatalf("scene 1 name changed: %q", string(d[SceneNamesBase:SceneNamesBase+3]))
+	}
+}
+
+func TestSetSceneNameRejectsLongAndNonASCII(t *testing.T) {
+	d := loadFixtureBody(t)
+	long := "Master of Puppets (Clean) Extended"
+	if err := SetSceneName(d, 0, long); err == nil {
+		t.Fatal("expected error for a name longer than 31 characters")
+	}
+	if err := SetSceneName(d, 0, "Кириллица"); err == nil {
+		t.Fatal("expected error for non-ASCII name")
+	}
+	if err := SetSceneName(d, 8, "x"); err == nil {
+		t.Fatal("expected error for scene out of range")
+	}
+}

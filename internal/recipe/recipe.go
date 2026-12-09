@@ -44,9 +44,11 @@ type ParamSpec struct {
 	Value   float64 `json:"value"`
 }
 
-// SceneSpec points blocks at channels or bypasses them per scene.
+// SceneSpec points blocks at channels or bypasses them per scene, and may carry
+// the scene's display name (ASCII, up to 31 characters).
 type SceneSpec struct {
 	Scene    int               `json:"scene"`
+	Name     string            `json:"name,omitempty"`
 	Channels map[string]string `json:"channels,omitempty"`
 	Bypass   map[string]bool   `json:"bypass,omitempty"`
 }
