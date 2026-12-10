@@ -1671,6 +1671,10 @@ func connect(log *slog.Logger) *device.Session {
 			// the unit while it is connected. Quit it gracefully (never kill),
 			// take the port, and bring the editor back when this command is done.
 			if qerr := quitEditor(); qerr != nil {
+				// Surface it once and exit without relaunching: on the -128 path
+				// the user has to close the editor by hand, and on any other
+				// failure editorStopped is still false, so restoreEditor is a
+				// no-op anyway.
 				fail(qerr)
 			}
 			editorStopped = true
@@ -1703,12 +1707,29 @@ var editorStopped bool
 
 const fm3EditorBundle = "com.FractalAudio.FM3Edit"
 
+// errEditorDialog marks an AppleScript quit that failed because FM3-Edit is
+// showing a modal dialog (error -128, "user canceled"). It is not retryable: the
+// user has to close the editor by hand, so the command reports it once and exits
+// instead of relaunching the editor in a loop.
+var errEditorDialog = errors.New("FM3_EDITOR_DIALOG")
+
+// quitEditorError classifies one failed AppleScript quit. -128 is AppleScript's
+// "user canceled": an unsaved-changes prompt is the usual cause, and the editor
+// keeps refusing until the user answers it.
+func quitEditorError(out string, err error) error {
+	lower := strings.ToLower(out)
+	if strings.Contains(out, "-128") || strings.Contains(lower, "user canceled") || strings.Contains(out, "Отменено") {
+		return fmt.Errorf("%w: FM3-Edit opened a dialog and refused to quit (AppleScript -128, user canceled). Close FM3-Edit manually (an unsaved-changes prompt is the usual cause) and re-run with --reclaim: %v", errEditorDialog, err)
+	}
+	return fmt.Errorf("quit %s: %v (%s)", fm3EditorBundle, err, strings.TrimSpace(out))
+}
+
 // quitEditor asks FM3-Edit to quit through AppleScript and waits for the serial
 // node to be released. A kill is never used: an unsaved-edit dialog or a hung
 // quit is reported instead of forcing the process down.
 func quitEditor() error {
 	if out, err := exec.Command("osascript", "-e", `tell application id "`+fm3EditorBundle+`" to quit`).CombinedOutput(); err != nil {
-		return fmt.Errorf("quit %s: %v (%s)", fm3EditorBundle, err, strings.TrimSpace(string(out)))
+		return quitEditorError(string(out), err)
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
