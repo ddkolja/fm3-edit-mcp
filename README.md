@@ -40,8 +40,9 @@ Go 1.27.4. Зависимости зафиксированы в `go.mod`:
 hermes -p ainik mcp add fm3 --command /Users/nikolai/Coding/fm3-edit-mcp/bin/fm3-edit-mcp
 ```
 
-Сервер уже добавлен; в новой сессии доступны 16 инструментов `fm3_*`.
-Новые: `fm3_apply_recipe` (рецепт к слоту; по умолчанию только диф,
+Сервер уже добавлен; в новой сессии доступны 18 инструментов `fm3_*`.
+Новые: `fm3_list_params` / `fm3_list_commands` (каталог параметров и реестр
+команд, только чтение), `fm3_apply_recipe` (рецепт к слоту; по умолчанию только диф,
 `dry_run:false` — запись), `fm3_create_from_donor` (пресет из донора, dry-run по
 умолчанию, `apply:true` — запись), `fm3_backup_slots` / `fm3_restore_slots`
 (диапазон слотов, `internal/backup`).
@@ -88,7 +89,7 @@ hermes -p ainik mcp add fm3 --command /Users/nikolai/Coding/fm3-edit-mcp/bin/fm3
   "name": "Lead Test",
   "amp": { "channel": 0, "type": "USA MK IIC+ Bright", "drive": 6 },
   "params": [
-    { "block": "delay", "channel": 0, "index": 3, "value": 4.5 }
+    { "block": "Drive", "channel": 0, "knob": "drive", "value": 6.5 }
   ],
   "scenes": [
     { "scene": 1, "name": "Battery (Rhy)", "channels": { "amp": "B" }, "bypass": { "drive": true } }
@@ -97,12 +98,15 @@ hermes -p ainik mcp add fm3 --command /Users/nikolai/Coding/fm3-edit-mcp/bin/fm3
 ```
 
 Поля необязательны; пустой рецепт (или только `name`) тоже валиден. Каналы —
-`0..3` (A–D), сцены — `0..7`, значения — в display-единицах `0..10`.
+`0..3` (A–D), сцены — `0..7`; `amp.*` и легаси-`index` — display `0..10`, а `value`
+в `knob`-пути — в реальных единицах каталога (мс, %, дБ, Гц; `0..10` только у ручек Drive/Amp).
 `amp.type` меняет модель ампа (effect 58, `sub 0x09`), `amp.drive` — ручка
-drive активного канала. `params` адресуют параметр **по индексу** (`block`,
-`channel`, `index`) — это основной путь для не-амповых блоков; парсер строгий:
-неизвестное поле, хвостовые данные или значение вне диапазона — ошибка, а не
-тихий no-op.
+drive активного канала. `params` адресуют параметр **по имени ручки** из
+каталога (`block`, `channel`, `knob`, `value`) — это основной путь для не-амповых
+блоков; легаси-путь по индексу (`block`, `channel`, `index`) остался, но на fw 13
+не видит Delay (89 колонок) и Drive (44): для них он даёт `BLOCK_NOT_FOUND`.
+`knob` и `index` вместе — `AMBIGUOUS_PARAM`. Парсер строгий: неизвестное поле,
+хвостовые данные или значение вне диапазона — ошибка, а не тихий no-op.
 
 `scenes[].name` пишет имя сцены в таблицу тела пресета (восемь ячеек по 32
 байта с `0x04`, ASCII, до 31 видимого символа, добивка пробелами и NUL).
@@ -112,6 +116,40 @@ drive активного канала. `params` адресуют парамет�
 Офлайн-сборка без устройства: `fm3ctl patch donor.syx --recipe r1.json --out
 s1.syx` и далее по цепочке, каждый прогон — поверх предыдущего выхода.
 `recipe.amp` адресует ОДИН канал, поэтому четыре канала = четыре прогона.
+
+## Каталог параметров
+
+`internal/catalog` — 625 строк / 9 семейств блоков (Amp, Cab, Reverb, Delay,
+Drive, Pitch, PEQ, GEQ, Gate): `block`, `knob`, `param_id` (индекс слова в теле
+== id каталога), единица, диапазон, кодировка (`enum` / `knob10` / `linear` /
+`log` / `unknown`). Значение кодируется шкалой 65534: `floor(x*65534+0.5)`,
+NaN/±Inf — `VALUE_OUT_OF_RANGE`. Статус строки:
+
+- `verified` — адрес и кодировка подтверждены на железе (пробой, круговой записью
+  или считыванием значения с экрана FM3-Edit); доказательство лежит в поле
+  `evidence` (`internal/catalog/overlay.json`);
+- `address` — адрес подтверждён корпусом пресетов (и кодировка `enum`/`knob10`),
+  на железе строка не снималась;
+- `unverified` — адрес или кодировка не доказаны. Рецепт по имени такой ручки
+  отвергает: `UNCALIBRATED_PARAM: <Блок>.<ручка>`.
+
+Рецепты принимают только `verified` и `address`. Сейчас `verified` — 18 строк
+(три `bypassmode`, десять непрерывных Delay/Reverb/Drive, Drive drive/tone/level,
+Amp drive/bass), `address` — 136, `unverified` — 471.
+
+```sh
+./bin/fm3ctl params [BLOCK] [--usable]          # строки каталога (JSON); --usable — только записываемые по имени
+./bin/fm3ctl params read FILE.syx --block Drive  # слова блока из дампа
+./bin/fm3ctl commands [--surface cli|mcp]       # реестр команд CLI и MCP
+./bin/fm3ctl probeparam --plan plan.json [--start N]  # проба адреса на железе, слот 511
+./bin/fm3ctl fingerprint FILE --block B --out OUT.syx # офлайн-пресет «отпечаток» (A = 16384, B = 32767)
+```
+
+В MCP каталог и реестр открывают `fm3_list_params` и `fm3_list_commands`.
+
+Данные каталога получены из github.com/TheAndrewStaker/mcp-midi-control
+(Apache-2.0) @ 2179fb4; подтверждения с железа — `internal/catalog/overlay.json`,
+регенерация — `cmd/gencatalog`.
 
 ## Что теперь быстро
 
@@ -151,6 +189,13 @@ readback'ом. Опираться на него нельзя: редактор �
 go test ./internal/...        # кодек, syx-движок, сессия, MCP handshake
 go test -fuzz=FuzzParse ./internal/sysex -fuzztime=20s
 ```
+
+Опциональные проверки через переменные окружения (без них тесты пропускаются):
+
+- `FM3_REF_DIR=<путь к mcp-midi-control>` — `go test ./cmd/gencatalog -run Regenerate`
+  регенерирует каталог и требует байт-в-байт совпадения с `params.json`;
+- `FM3_CORPUS_DIR=<каталог с бэкапом .syx>` — сверка каталога с корпусом реальных
+  пресетов (адрес == индекс слова, доля enum-значений в допустимом диапазоне).
 
 Эмулятор FM3 находится в `internal/emulator`: отвечает на fn=0x03/0x43 теми же
 фреймами, что живое устройство, принимает host→device дамп (`0x77/0x78/0x79`) и

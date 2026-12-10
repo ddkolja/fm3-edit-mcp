@@ -1,1 +1,131 @@
-{"schema": 1, "rows": []}
+{
+ "schema": 1,
+ "rows": [
+  {
+   "block": "Delay",
+   "knob": "bypassmode",
+   "status": "verified",
+   "encoding": "enum",
+   "evidence": "HW-1 P1 .hermes/reports/hw1-probes-start0.json index 4: PASS (ch A word 3, 3 -> 1, want 1, one word changed); HW-2 P2 .hermes/reports/hw2-roundtrip.json: by-name recipe write to slot 511, readback 2 == want 2 (verified_by_readback). Address and raw value exact; enum ordinal names not read on screen."
+  },
+  {
+   "block": "Reverb",
+   "knob": "bypassmode",
+   "status": "verified",
+   "encoding": "enum",
+   "evidence": "HW-1 P1 .hermes/reports/hw1-probes-start5.json index 8: PASS (ch A word 16, 3 -> 1, want 1, one word changed); HW-2 P2 .hermes/reports/hw2-roundtrip.json: by-name recipe write to slot 511, readback 2 == want 2 (verified_by_readback). Address and raw value exact; enum ordinal names not read on screen."
+  },
+  {
+   "block": "Drive",
+   "knob": "bypassmode",
+   "status": "verified",
+   "encoding": "enum",
+   "evidence": "HW-1 P1 .hermes/reports/hw1-probes-start5.json index 11: PASS (ch A word 5, 0 -> 1, want 1, one word changed). Address and raw value exact; enum ordinal names not read on screen; no P2 row."
+  },
+  {
+   "block": "Delay",
+   "knob": "mix",
+   "status": "verified",
+   "encoding": "linear",
+   "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Mix matches; raw 16384 -> 25.0%, raw 32767 -> 50.0%; linear 0..100 predicts 25.0/50.0 (log undefined, min 0)."
+  },
+  {
+   "block": "Delay",
+   "knob": "level",
+   "status": "verified",
+   "encoding": "linear",
+   "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Level matches; raw 16384 -> -55.0 dB, raw 32767 -> -30.0 dB; linear -80..20 predicts -55.0/-30.0 (log undefined, min < 0)."
+  },
+  {
+   "block": "Delay",
+   "knob": "locut",
+   "status": "verified",
+   "encoding": "log",
+   "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Low Cut matches; raw 16384 -> 63.2 Hz, raw 32767 -> 200.0 Hz; log 20..2000 predicts 63.25/200.00, linear would give 515/1010."
+  },
+  {
+   "block": "Delay",
+   "knob": "hicut",
+   "status": "verified",
+   "encoding": "log",
+   "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label High Cut matches; raw 16384 -> 632 Hz, raw 32767 -> 2000 Hz (screen shows integers); log 200..20000 predicts 632.48/2000.00, linear would give 5150/10100."
+  },
+  {
+   "block": "Reverb",
+   "knob": "time",
+   "status": "verified",
+   "encoding": "linear",
+   "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Time matches; raw 16384 -> 25.08 s, raw 32767 -> 50.05 s; linear 0.1..100 predicts 25.08/50.05, log would give 0.56/3.16."
+  },
+  {
+   "block": "Reverb",
+   "knob": "mix",
+   "status": "verified",
+   "encoding": "linear",
+   "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Mix matches; raw 16384 -> 25.0%, raw 32767 -> 50.0%; linear 0..100 predicts 25.0/50.0 (log undefined, min 0)."
+  },
+  {
+   "block": "Reverb",
+   "knob": "predelay",
+   "status": "verified",
+   "encoding": "linear",
+   "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Pre-Delay matches; raw 16384 -> 250.0 ms, raw 32767 -> 500.0 ms; linear 0..1000 predicts 250/500 (log undefined, min 0)."
+  },
+  {
+   "block": "Reverb",
+   "knob": "hicut",
+   "status": "verified",
+   "encoding": "log",
+   "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label High Cut Frequency matches; raw 16384 -> 632.48 Hz, raw 32767 -> 2000.0 Hz; log 200..20000 predicts 632.48/2000.00, linear would give 5150/10100."
+  },
+  {
+   "block": "Reverb",
+   "knob": "size",
+   "status": "verified",
+   "encoding": "linear",
+   "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Size matches; raw 16384 -> 25.8, raw 32767 -> 50.5; linear 1..100 predicts 25.75/50.5 (screen rounds to 0.1), log would give 3.16/10."
+  },
+  {
+   "block": "Drive",
+   "knob": "mix",
+   "status": "verified",
+   "encoding": "linear",
+   "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Mix matches (both channels); raw 16384 -> 25.0%, raw 32767 -> 50.0%; linear 0..100 predicts 25.0/50.0 (log undefined, min 0)."
+  },
+  {
+   "block": "Drive",
+   "knob": "drive",
+   "status": "verified",
+   "encoding": "knob10",
+   "evidence": "HW-1 P1 .hermes/reports/hw1-probes-start5.json index 9 and 12: PASS (ch A word 1, 0 -> 40631; ch B word 1, 0 -> 16384); HW-2 P2 .hermes/reports/hw2-roundtrip.json: recipe value 6.5 -> raw 42597 readback exact; HW-2 P3 .hermes/reports/hw2-fingerprint.md: 2.50/5.00 at raw 16384/32767 on both types. On-screen label is \"Gain\" on Klone Chirron and \"Drive\" on Horizon Precision Drive; catalog label stays \"Drive\"."
+  },
+  {
+   "block": "Drive",
+   "knob": "tone",
+   "status": "verified",
+   "encoding": "knob10",
+   "evidence": "HW-1 P1 .hermes/reports/hw1-probes-start5.json index 10: PASS (ch A word 2, 41414 -> 20584); HW-2 P2 .hermes/reports/hw2-roundtrip.json: recipe value 4 -> raw 26214 readback exact; HW-2 P3 .hermes/reports/hw2-fingerprint.md: 2.50/5.00 at raw 16384/32767. On-screen label is \"Treble\" on Klone Chirron; Horizon Precision Drive label not identified; catalog label stays \"Tone\"."
+  },
+  {
+   "block": "Drive",
+   "knob": "level",
+   "status": "verified",
+   "encoding": "knob10",
+   "evidence": "HW-2 P2 .hermes/reports/hw2-roundtrip.json: recipe value 7 -> raw 45874 readback exact; HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Level matches, 2.50/5.00 at raw 16384/32767."
+  },
+  {
+   "block": "Amp",
+   "knob": "drive",
+   "status": "verified",
+   "encoding": "knob10",
+   "evidence": "HW-1 P1 .hermes/reports/hw1-probes-start0.json index 0: PASS (ch A word 7, 24007 -> 8061, want 8061, one word changed); user read on the device after a power-cycle: preset 511 Amp ch A Gain = 1.23 (8061/65534*10). Label Gain matches. Channel A, single amp model only; no fingerprint pass."
+  },
+  {
+   "block": "Amp",
+   "knob": "bass",
+   "status": "verified",
+   "encoding": "knob10",
+   "evidence": "HW-1 P1 .hermes/reports/hw1-probes-start0.json index 1: PASS (ch A word 8, 26023 -> 29884, want 29884, one word changed); user read on the device after a power-cycle: preset 511 Amp ch A Bass = 4.56 (29884/65534*10). Label Bass matches. Channel A, single amp model only; no fingerprint pass."
+  }
+ ]
+}

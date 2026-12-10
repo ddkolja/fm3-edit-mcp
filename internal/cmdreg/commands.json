@@ -259,7 +259,7 @@
       "args": "--block B (--knob K | --param-id N) --channel C (--norm F | --ordinal N) [--reclaim] | --plan FILE.json [--start N]",
       "device": true,
       "writes": true,
-      "status": "research",
+      "status": "hardware_verified",
       "summary": "Address probe on scratch slot 511, no flash writes: confirm the edit buffer holds the slot, write one parameter into the edit buffer, read the buffer back and judge; exit 1 unless PASS."
     },
     {

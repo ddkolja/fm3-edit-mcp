@@ -416,7 +416,7 @@ func TestCommittedCatalogGolden(t *testing.T) {
 	}
 
 	wantRows := map[string]int{"Amp": 142, "Cab": 95, "Reverb": 71, "Delay": 88, "Drive": 43, "Pitch": 114, "PEQ": 33, "GEQ": 20, "Gate": 19}
-	wantAddress := map[string]int{"Amp": 0, "Cab": 31, "Reverb": 14, "Delay": 25, "Drive": 19, "Pitch": 32, "PEQ": 14, "GEQ": 2, "Gate": 5}
+	wantAddress := map[string]int{"Amp": 0, "Cab": 31, "Reverb": 13, "Delay": 24, "Drive": 15, "Pitch": 32, "PEQ": 14, "GEQ": 2, "Gate": 5}
 	rows := map[string]int{}
 	addr := map[string]int{}
 	enc := map[catalog.Encoding]int{}
@@ -438,16 +438,43 @@ func TestCommittedCatalogGolden(t *testing.T) {
 		}
 	}
 	for e, want := range map[catalog.Encoding]int{
-		catalog.EncUnknown: 399, catalog.EncEnum: 165, catalog.EncKnob10: 42, catalog.EncLog: 19,
+		catalog.EncUnknown: 390, catalog.EncEnum: 165, catalog.EncKnob10: 42, catalog.EncLog: 21, catalog.EncLinear: 7,
 	} {
 		if enc[e] != want {
 			t.Errorf("encoding %s = %d, want %d", e, enc[e], want)
 		}
 	}
+	verified := 0
+	for _, p := range c.Params {
+		if p.Status == catalog.StatusVerified {
+			verified++
+		}
+	}
+	if verified != 18 {
+		t.Errorf("verified rows = %d, want 18", verified)
+	}
+}
+
+// writeEmptyOverlay writes a test-local overlay with no rows, so tests that use
+// the tiny testdata ref do not depend on the committed overlay's rows (which
+// name Reverb/Amp rows the excerpt does not contain).
+func writeEmptyOverlay(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "overlay.json")
+	if err := os.WriteFile(path, []byte("{\"schema\": 1, \"rows\": []}\n"), 0o644); err != nil {
+		t.Fatalf("write test overlay: %v", err)
+	}
+	return path
 }
 
 // generateFromRefDir regenerates the catalog bytes from a ref checkout.
 func generateFromRefDir(t *testing.T, refDir string) []byte {
+	t.Helper()
+	return generateFromRefDirOverlay(t, refDir, committedOverlayPath)
+}
+
+// generateFromRefDirOverlay is generateFromRefDir with an explicit overlay.
+func generateFromRefDirOverlay(t *testing.T, refDir, overlayPath string) []byte {
 	t.Helper()
 	params, err := os.ReadFile(filepath.Join(refDir, paramsRel))
 	if err != nil {
@@ -457,7 +484,7 @@ func generateFromRefDir(t *testing.T, refDir string) []byte {
 	if err != nil {
 		t.Fatalf("read ref ranges: %v", err)
 	}
-	overlay, err := os.ReadFile(committedOverlayPath)
+	overlay, err := os.ReadFile(overlayPath)
 	if err != nil {
 		t.Fatalf("read overlay: %v", err)
 	}
@@ -500,7 +527,7 @@ func TestRegenerate(t *testing.T) {
 // instead of passing silently.
 func TestRegenerateRejectsStaleRef(t *testing.T) {
 	dir := writeTestdataRef(t)
-	err := compareWithCommitted(generateFromRefDir(t, dir))
+	err := compareWithCommitted(generateFromRefDirOverlay(t, dir, writeEmptyOverlay(t)))
 	wantErrCode(t, err, "regenerated catalog differs from internal/catalog/params.json")
 }
 
@@ -510,8 +537,9 @@ func TestRunCleanAndDirtyRef(t *testing.T) {
 	git(t, dir, "add", paramsRel, rangesRel)
 	git(t, dir, "commit", "-q", "-m", "ref")
 
+	overlay := writeEmptyOverlay(t)
 	out := filepath.Join(t.TempDir(), "params.json")
-	if err := run(dir, committedOverlayPath, out); err != nil {
+	if err := run(dir, overlay, out); err != nil {
 		t.Fatalf("run on clean ref: %v", err)
 	}
 	data, err := os.ReadFile(out)
@@ -537,7 +565,7 @@ func TestRunCleanAndDirtyRef(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Fatalf("close ref params.ts: %v", err)
 	}
-	wantErrCode(t, run(dir, committedOverlayPath, out), "REF_DIRTY")
+	wantErrCode(t, run(dir, overlay, out), "REF_DIRTY")
 }
 
 // writeTestdataRef lays out a ref checkout holding the testdata excerpts.

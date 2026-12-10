@@ -226,8 +226,8 @@
       "display_min": 0,
       "display_max": 10,
       "enum_count": 0,
-      "status": "unverified",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-1 P1 .hermes/reports/hw1-probes-start0.json index 0: PASS (ch A word 7, 24007 -\u003e 8061, want 8061, one word changed); user read on the device after a power-cycle: preset 511 Amp ch A Gain = 1.23 (8061/65534*10). Label Gain matches. Channel A, single amp model only; no fingerprint pass."
     },
     {
       "block": "Amp",
@@ -241,8 +241,8 @@
       "display_min": 0,
       "display_max": 10,
       "enum_count": 0,
-      "status": "unverified",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-1 P1 .hermes/reports/hw1-probes-start0.json index 1: PASS (ch A word 8, 26023 -\u003e 29884, want 29884, one word changed); user read on the device after a power-cycle: preset 511 Amp ch A Bass = 4.56 (29884/65534*10). Label Bass matches. Channel A, single amp model only; no fingerprint pass."
     },
     {
       "block": "Amp",
@@ -3716,13 +3716,13 @@
       "symbol": "REVERB_TIME",
       "label": "Time",
       "kind": "float",
-      "encoding": "unknown",
+      "encoding": "linear",
       "unit": "seconds",
       "display_min": 0.1,
       "display_max": 100,
       "enum_count": 0,
-      "status": "unverified",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Time matches; raw 16384 -\u003e 25.08 s, raw 32767 -\u003e 50.05 s; linear 0.1..100 predicts 25.08/50.05, log would give 0.56/3.16."
     },
     {
       "block": "Reverb",
@@ -3731,13 +3731,13 @@
       "symbol": "REVERB_HICUT",
       "label": "High Cut Frequency",
       "kind": "float",
-      "encoding": "unknown",
+      "encoding": "log",
       "unit": "hz",
       "display_min": 200,
       "display_max": 20000,
       "enum_count": 0,
-      "status": "unverified",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label High Cut Frequency matches; raw 16384 -\u003e 632.48 Hz, raw 32767 -\u003e 2000.0 Hz; log 200..20000 predicts 632.48/2000.00, linear would give 5150/10100."
     },
     {
       "block": "Reverb",
@@ -3776,13 +3776,13 @@
       "symbol": "REVERB_SIZE",
       "label": "Size",
       "kind": "float",
-      "encoding": "unknown",
+      "encoding": "linear",
       "unit": "percent",
       "display_min": 1,
       "display_max": 100,
       "enum_count": 0,
-      "status": "unverified",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Size matches; raw 16384 -\u003e 25.8, raw 32767 -\u003e 50.5; linear 1..100 predicts 25.75/50.5 (screen rounds to 0.1), log would give 3.16/10."
     },
     {
       "block": "Reverb",
@@ -3836,13 +3836,13 @@
       "symbol": "REVERB_PREDELAY",
       "label": "Pre-Delay",
       "kind": "float",
-      "encoding": "unknown",
+      "encoding": "linear",
       "unit": "ms",
       "display_min": 0,
       "display_max": 1000,
       "enum_count": 0,
-      "status": "unverified",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Pre-Delay matches; raw 16384 -\u003e 250.0 ms, raw 32767 -\u003e 500.0 ms; linear 0..1000 predicts 250/500 (log undefined, min 0)."
     },
     {
       "block": "Reverb",
@@ -3896,13 +3896,13 @@
       "symbol": "REVERB_MIX",
       "label": "Mix",
       "kind": "float",
-      "encoding": "unknown",
+      "encoding": "linear",
       "unit": "percent",
       "display_min": 0,
       "display_max": 100,
       "enum_count": 0,
-      "status": "unverified",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Mix matches; raw 16384 -\u003e 25.0%, raw 32767 -\u003e 50.0%; linear 0..100 predicts 25.0/50.0 (log undefined, min 0)."
     },
     {
       "block": "Reverb",
@@ -3946,8 +3946,8 @@
       "display_min": 0,
       "display_max": 4,
       "enum_count": 5,
-      "status": "address",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-1 P1 .hermes/reports/hw1-probes-start5.json index 8: PASS (ch A word 16, 3 -\u003e 1, want 1, one word changed); HW-2 P2 .hermes/reports/hw2-roundtrip.json: by-name recipe write to slot 511, readback 2 == want 2 (verified_by_readback). Address and raw value exact; enum ordinal names not read on screen."
     },
     {
       "block": "Reverb",
@@ -4766,13 +4766,13 @@
       "symbol": "DELAY_MIX",
       "label": "Mix",
       "kind": "float",
-      "encoding": "unknown",
+      "encoding": "linear",
       "unit": "percent",
       "display_min": 0,
       "display_max": 100,
       "enum_count": 0,
-      "status": "unverified",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Mix matches; raw 16384 -\u003e 25.0%, raw 32767 -\u003e 50.0%; linear 0..100 predicts 25.0/50.0 (log undefined, min 0)."
     },
     {
       "block": "Delay",
@@ -4781,13 +4781,13 @@
       "symbol": "DELAY_LEVEL",
       "label": "Level",
       "kind": "float",
-      "encoding": "unknown",
+      "encoding": "linear",
       "unit": "db",
       "display_min": -80,
       "display_max": 20,
       "enum_count": 0,
-      "status": "unverified",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Level matches; raw 16384 -\u003e -55.0 dB, raw 32767 -\u003e -30.0 dB; linear -80..20 predicts -55.0/-30.0 (log undefined, min \u003c 0)."
     },
     {
       "block": "Delay",
@@ -4816,8 +4816,8 @@
       "display_min": 0,
       "display_max": 4,
       "enum_count": 5,
-      "status": "address",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-1 P1 .hermes/reports/hw1-probes-start0.json index 4: PASS (ch A word 3, 3 -\u003e 1, want 1, one word changed); HW-2 P2 .hermes/reports/hw2-roundtrip.json: by-name recipe write to slot 511, readback 2 == want 2 (verified_by_readback). Address and raw value exact; enum ordinal names not read on screen."
     },
     {
       "block": "Delay",
@@ -5011,8 +5011,8 @@
       "display_min": 20,
       "display_max": 2000,
       "enum_count": 0,
-      "status": "unverified",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Low Cut matches; raw 16384 -\u003e 63.2 Hz, raw 32767 -\u003e 200.0 Hz; log 20..2000 predicts 63.25/200.00, linear would give 515/1010."
     },
     {
       "block": "Delay",
@@ -5021,13 +5021,13 @@
       "symbol": "DELAY_HICUT",
       "label": "High Cut",
       "kind": "float",
-      "encoding": "unknown",
+      "encoding": "log",
       "unit": "hz",
       "display_min": 200,
       "display_max": 20000,
       "enum_count": 0,
-      "status": "unverified",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label High Cut matches; raw 16384 -\u003e 632 Hz, raw 32767 -\u003e 2000 Hz (screen shows integers); log 200..20000 predicts 632.48/2000.00, linear would give 5150/10100."
     },
     {
       "block": "Delay",
@@ -6106,8 +6106,8 @@
       "display_min": 0,
       "display_max": 10,
       "enum_count": 0,
-      "status": "address",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-1 P1 .hermes/reports/hw1-probes-start5.json index 9 and 12: PASS (ch A word 1, 0 -\u003e 40631; ch B word 1, 0 -\u003e 16384); HW-2 P2 .hermes/reports/hw2-roundtrip.json: recipe value 6.5 -\u003e raw 42597 readback exact; HW-2 P3 .hermes/reports/hw2-fingerprint.md: 2.50/5.00 at raw 16384/32767 on both types. On-screen label is \"Gain\" on Klone Chirron and \"Drive\" on Horizon Precision Drive; catalog label stays \"Drive\"."
     },
     {
       "block": "Drive",
@@ -6121,8 +6121,8 @@
       "display_min": 0,
       "display_max": 10,
       "enum_count": 0,
-      "status": "address",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-1 P1 .hermes/reports/hw1-probes-start5.json index 10: PASS (ch A word 2, 41414 -\u003e 20584); HW-2 P2 .hermes/reports/hw2-roundtrip.json: recipe value 4 -\u003e raw 26214 readback exact; HW-2 P3 .hermes/reports/hw2-fingerprint.md: 2.50/5.00 at raw 16384/32767. On-screen label is \"Treble\" on Klone Chirron; Horizon Precision Drive label not identified; catalog label stays \"Tone\"."
     },
     {
       "block": "Drive",
@@ -6136,8 +6136,8 @@
       "display_min": 0,
       "display_max": 10,
       "enum_count": 0,
-      "status": "address",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-2 P2 .hermes/reports/hw2-roundtrip.json: recipe value 7 -\u003e raw 45874 readback exact; HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Level matches, 2.50/5.00 at raw 16384/32767."
     },
     {
       "block": "Drive",
@@ -6146,13 +6146,13 @@
       "symbol": "FUZZ_MIX",
       "label": "Mix",
       "kind": "float",
-      "encoding": "unknown",
+      "encoding": "linear",
       "unit": "percent",
       "display_min": 0,
       "display_max": 100,
       "enum_count": 0,
-      "status": "unverified",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-2 P3 .hermes/reports/hw2-fingerprint.md: label Mix matches (both channels); raw 16384 -\u003e 25.0%, raw 32767 -\u003e 50.0%; linear 0..100 predicts 25.0/50.0 (log undefined, min 0)."
     },
     {
       "block": "Drive",
@@ -6166,8 +6166,8 @@
       "display_min": 0,
       "display_max": 1,
       "enum_count": 2,
-      "status": "address",
-      "evidence": ""
+      "status": "verified",
+      "evidence": "HW-1 P1 .hermes/reports/hw1-probes-start5.json index 11: PASS (ch A word 5, 0 -\u003e 1, want 1, one word changed). Address and raw value exact; enum ordinal names not read on screen; no P2 row."
     },
     {
       "block": "Drive",

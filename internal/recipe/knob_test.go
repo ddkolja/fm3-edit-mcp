@@ -178,7 +178,7 @@ func TestApplyKnobErrorsLeaveInputUnmodified(t *testing.T) {
 		{"unknown block", `{"params":[{"block":"No Such Block","channel":0,"knob":"drive","value":5}]}`, "UNKNOWN_BLOCK:"},
 		{"unknown knob", `{"params":[{"block":"Drive","channel":0,"knob":"nope","value":5}]}`, "UNKNOWN_KNOB:"},
 		{"delay time unverified", `{"params":[{"block":"Delay","channel":0,"knob":"time","value":250}]}`, "UNCALIBRATED_PARAM: Delay.time"},
-		{"amp drive unverified", `{"params":[{"block":"Amp","channel":0,"knob":"drive","value":5}]}`, "UNCALIBRATED_PARAM: Amp.drive"},
+		{"amp mid unverified", `{"params":[{"block":"Amp","channel":0,"knob":"mid","value":5}]}`, "UNCALIBRATED_PARAM: Amp.mid"},
 		{"drive over range", `{"params":[{"block":"Drive","channel":0,"knob":"drive","value":10.5}]}`, "VALUE_OUT_OF_RANGE:"},
 	}
 	for _, tc := range cases {

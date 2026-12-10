@@ -97,7 +97,8 @@ AckTimeout, пересылается **один** раз (`LoadResult.retries` =
 
 Формат ( `internal/recipe` ) — один JSON: `name`, `amp` (channel 0..3, type,
 drive/bass/mid/treble/presence/master в display-единицах 0..10), `params`
-(`block`, `channel`, `index`, `value` 0..10), `scenes` (`scene` 0..7,
+(`block`, `channel`, `knob` по имени из каталога или `index` — легаси, `value`;
+оба сразу — `AMBIGUOUS_PARAM`), `scenes` (`scene` 0..7,
 `channels` A–D, `bypass`). Парсер строгий: неизвестное поле, хвостовые данные
 или значение вне диапазона — ошибка, а не тихий no-op.
 
@@ -108,7 +109,8 @@ drive/bass/mid/treble/presence/master в display-единицах 0..10), `param
 `raw_equal=true`.
 
 Ограничения: правится только существующая цепочка блоков (вставки нет),
-не-амповые блоки адресуются по индексу параметра, а не по имени ручки.
+`unverified`-ручки каталога по имени не пишутся (`UNCALIBRATED_PARAM`), легаси-путь
+по индексу не видит Delay (89 колонок) и Drive (44) — см. «Каталог параметров».
 
 ## Декодер тела пресета (подтверждено на дампе слота 200)
 
@@ -131,7 +133,19 @@ drive/bass/mid/treble/presence/master в display-единицах 0..10), `param
 | sag | 44 |
 | presence | 46 |
 
-Правило: `param = word_index + 6`. Идентификаторы из xLua/AM4-каталога (drive=7, bass=8) на FM3 **не работают** — они сдвинуты.
+Правило: `param = word_index + 6`. Это пространство id **setparam-кадра** (`fn=0x01 sub 0x52/0x09`), а не слов тела: в словах тела (каталог, `probeparam`) drive = слово 7, bass = слово 8 — подтверждено на железе (см. «Каталог параметров»). Утверждение «drive=7, bass=8 не работают» верно только внутри setparam-пространства.
+
+## Каталог параметров (`internal/catalog`)
+
+- **Путь по имени ручки.** `params[]: {"block","channel","knob","value"}` резолвится через каталог в слово тела; запись — `body.SetParamRaw`. Гипотеза H1: индекс слова в массиве канала == `param_id` каталога (смещение блока + 17 слов заголовка + канал×cols + id×2); на корпусе реальных пресетов доля enum-значений в допустимом диапазоне при сдвиге 0 равна 1.000 для Amp/Cab/Reverb/Delay/Drive/Pitch/GEQ/Gate, при ±1 ≤ 0.96. Шкала устройства `FullScale = 65534`, `raw = floor(x*65534 + 0.5)` (65535 в корпусе не встречается).
+- **Статусы:** `verified` (железо) / `address` (корпус + кодировка enum|knob10) / `unverified`. Рецепты принимают первые два; `unverified` → `UNCALIBRATED_PARAM`. Сейчас 18 / 136 / 471 из 625 строк; доказательства — `internal/catalog/overlay.json` (поле `evidence`).
+- **Amp (подпись ручек) — результат железа, Q1 закрыт.** Каталог верен: слово 7 = Gain, слово 8 = Bass. Проба записала в слово 7 значение 8061, в слово 8 — 29884; после power-cycle пользователь прочитал на экране Gain **1.23**, Bass **4.56** (8061/65534·10 и 29884/65534·10, точное knob10 в двух разных точках). Amp drive/bass — `verified`; mid/treble/master/presence остаются `unverified`.
+- **Подпись ручек зависит от типа (Drive, снято по отпечатку 511).** Тип у Drive/Delay/Reverb — свойство канала, не блока. Каталожный `drive` на экране: **Gain** у Klone Chirron, **Drive** у Horizon Precision Drive; `tone` — **Treble** у Klone Chirron, у Horizon подпись не определена (на экране Attack и Bright; Drive, Bright и Level все показывали 5.00). Типы шире каталога: у Horizon есть Attack 2.29 и Bright 5.00 вне 4-ручечного набора каталога.
+- **Логарифмические кодировки подтверждены:** Delay.locut (20..2000 Hz), Delay.hicut и Reverb.hicut (200..20000 Hz): `min·(max/min)^(raw/65534)`; Reverb.hicut при raw 16384 читается 632.48 Hz (линейная модель дала бы 5150). Остальные непрерывные строки отпечатка — линейные (`linear`).
+- **Delay.time — диапазон зависит от типа.** Digital Mono: raw 32767 → 8000 мс (общий 1..16000 верен). Stereo BBD: raw 16384 → 750 мс (общая модель дала бы 4001), то есть максимум ≈ 3000 мс (одна точка — вывод, не значение каталога). Строка остаётся `unverified`, пока нет таблицы «тип → диапазон».
+- **Delay.feed не продвигается:** живая запись в слово 10 двигает и слово 12 (`feedr`, 47463 → 45433, FAIL_EXTRA_WORDS); запись по имени молча переписала бы feedr. Линейная шкала −100..100 по слову 12 согласуется с экраном в одной точке (канал A, 44.9 %).
+- **Легаси-путь по индексу** (`blockCols`) не видит Delay (89 колонок) и Drive (44): на fw 13 он даёт `BLOCK_NOT_FOUND`; именная запись через каталог для них работает (запинено регрессионным тестом).
+- Данные каталога сгенерированы `cmd/gencatalog` из github.com/TheAndrewStaker/mcp-midi-control (Apache-2.0) @ 2179fb4.
 
 ## Experimental
 
@@ -151,20 +165,20 @@ drive/bass/mid/treble/presence/master в display-единицах 0..10), `param
 
 - Сцены: имена, bypass, controllers (bypass по сценам есть в теле пресета, но не проверялся записью).
 - Вставка блоков в цепочку: рецепт правит только существующие блоки донора.
-- Имена ручек для не-амповых блоков: сейчас они адресуются по индексу параметра.
+- Имена ручек для не-амповых блоков: есть в каталоге (`knob`), но 471 строка `unverified`, карты «тип → подпись/диапазон» нет.
 - MIDI DIN как альтернативный транспорт.
 - Сценарии/каналы: правка произвольной сцены с переключением и возвратом.
 - Банки целиком: чтение и восстановление полного банка (диапазон слотов — да,
   `fm3_backup_slots` / `fm3_restore_slots` и `fm3ctl backup|restore`).
 
-## MCP tools (16)
+## MCP tools (18)
 
 `fm3_connect`, `fm3_disconnect`, `fm3_get_connection_status`,
 `fm3_get_device_info`, `fm3_diagnostics`, `fm3_read_stored_preset`,
 `fm3_export_syx`, `fm3_validate_syx`, `fm3_backup_preset`,
 `fm3_prepare_save`, `fm3_save_preset`, `fm3_apply_recipe`,
 `fm3_create_from_donor`, `fm3_backup_slots`, `fm3_restore_slots`,
-`fm3_get_operation_history`.
+`fm3_get_operation_history`, `fm3_list_params`, `fm3_list_commands`.
 
 Пишут на устройство `fm3_save_preset` (после плана из `fm3_prepare_save`),
 `fm3_apply_recipe` (только при `dry_run:false`) и `fm3_create_from_donor` /
