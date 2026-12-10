@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nikolai/fm3-edit-mcp/internal/body"
 	"github.com/nikolai/fm3-edit-mcp/internal/catalog"
@@ -217,7 +216,7 @@ func TestRunProbeParamGolden(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s, link := probeSession(t)
-			res, err := runProbeParam(s, cat, tc.opts, probeRetry{})
+			res, err := runProbeParam(s, cat, tc.opts, nil)
 			if err != nil {
 				t.Fatalf("runProbeParam: %v", err)
 			}
@@ -230,10 +229,129 @@ func TestRunProbeParamGolden(t *testing.T) {
 			if res.ParamID != tc.param || res.Channel != tc.opts.channel {
 				t.Errorf("param_id/channel = %d/%d, want %d/%d", res.ParamID, res.Channel, tc.param, tc.opts.channel)
 			}
-			if got := link.LastStoreSlot(); got != probeSlot {
-				t.Errorf("STORE slot = %d, want %d", got, probeSlot)
+			if got := link.LastStoreSlot(); got != -1 {
+				t.Errorf("STORE slot = %d, want -1: probes never write flash", got)
 			}
 		})
+	}
+}
+
+// wordAt reads the little-endian u16 of a decoded body at an in-range offset.
+func wordAt(d []byte, off int) uint16 {
+	return uint16(d[off]) | uint16(d[off+1])<<8
+}
+
+// bufferWord reads one decoded word of the emulator's EDIT BUFFER at the
+// address the catalog gives for (block, channel, param).
+func bufferWord(t *testing.T, s *device.Session, cat *catalog.Catalog, block string, channel, param int) uint16 {
+	t.Helper()
+	buf, err := readEditBufferProbe(s, bufProbeTimeout, 3)
+	if err != nil {
+		t.Fatalf("read edit buffer: %v", err)
+	}
+	blk, _ := cat.Block(block)
+	blocks := body.FindBlocks(buf.body, blk.Cols)
+	if len(blocks) != 1 {
+		t.Fatalf("%s blocks in the buffer = %d, want 1", block, len(blocks))
+	}
+	off, err := body.ParamOffset(blocks[0], channel, param)
+	if err != nil {
+		t.Fatalf("ParamOffset: %v", err)
+	}
+	return wordAt(buf.body, off)
+}
+
+// AMENDMENT A5: a probe never writes flash. The sub 0x52/0x09 write lands in the
+// edit buffer, the verdict is read from the buffer, and no STORE is ever sent.
+func TestRunProbeParamNeverStores(t *testing.T) {
+	s, link := probeSession(t)
+	cat := defaultCatalog(t)
+	o := probeOpts{block: "Drive", knob: "drive", paramID: -1, channel: 0, norm: f64(0.62)}
+
+	res, err := runProbeParam(s, cat, o, nil)
+	if err != nil {
+		t.Fatalf("runProbeParam: %v", err)
+	}
+	if res.Verdict.Status != probe.StatusPass {
+		t.Fatalf("verdict = %s (%s), want PASS", res.Verdict.Status, res.Verdict.Detail)
+	}
+	if got := link.LastStoreSlot(); got != -1 {
+		t.Fatalf("STORE slot = %d, want -1: a probe must not write flash", got)
+	}
+	if got := link.ParamWrites(); got != 1 {
+		t.Fatalf("param writes = %d, want 1", got)
+	}
+	if got := bufferWord(t, s, cat, "Drive", 0, res.ParamID); got != res.Want {
+		t.Fatalf("edit buffer word = %d, want %d: the verdict must describe the buffer", got, res.Want)
+	}
+	for _, key := range []string{"store", "post_dump"} {
+		if _, ok := res.TimingsMS[key]; ok {
+			t.Errorf("timings carry the removed %q phase", key)
+		}
+	}
+}
+
+// Without STORE the buffer no longer equals slot 511 after the first probe, so a
+// plan must not demand that equality again: every probe of one session lands.
+func TestProbePlanRunsManyProbesWithoutStore(t *testing.T) {
+	s, link := probeSession(t)
+	plan := []probePlanItem{
+		{Block: "Drive", Knob: "drive", Channel: 0, Norm: f64(0.62)},
+		{Block: "Delay", Knob: "time", Channel: 1, Norm: f64(0.25)},
+		{Block: "Drive", Knob: "tone", Channel: 0, Norm: f64(0.3)},
+		{Block: "Drive", Knob: "level", Channel: 0, Norm: f64(0.4)},
+	}
+	res := runProbePlan(s, defaultCatalog(t), plan)
+	if res.Aborted || len(res.Results) != len(plan) {
+		t.Fatalf("plan = %s, want %d results and no abort", dumpJSON(res), len(plan))
+	}
+	for _, r := range res.Results {
+		if r.Verdict == nil || r.Verdict.Status != probe.StatusPass {
+			t.Fatalf("result = %s, want PASS", dumpJSON(r))
+		}
+	}
+	if got := link.LastStoreSlot(); got != -1 {
+		t.Fatalf("STORE slot = %d after the plan, want -1: probing must not write flash", got)
+	}
+	if got := link.ParamWrites(); got != len(plan) {
+		t.Fatalf("param writes = %d, want %d", got, len(plan))
+	}
+}
+
+// The HW runs recorded FAIL_NO_CHANGE from stored reads that could have raced
+// the wedge. The same verdict must come from the buffer when the write truly
+// lands nowhere (the emulator drops a write whose address is outside the body).
+func TestRunProbeParamNoChangeFromBuffer(t *testing.T) {
+	s, link := probeSession(t)
+	link.SetParamWriteOffset(1 << 20)
+	res, err := runProbeParam(s, defaultCatalog(t), probeOpts{block: "Drive", knob: "drive", paramID: -1, channel: 0, norm: f64(0.62)}, nil)
+	if err != nil {
+		t.Fatalf("runProbeParam: %v", err)
+	}
+	if res.Verdict.Status != probe.StatusFailNoChange {
+		t.Fatalf("verdict = %s (%s), want FAIL_NO_CHANGE", res.Verdict.Status, res.Verdict.Detail)
+	}
+	if got := link.LastStoreSlot(); got != -1 {
+		t.Fatalf("STORE slot = %d, want -1", got)
+	}
+}
+
+// A second probe over a word the buffer already holds cannot prove the address:
+// INCONCLUSIVE, judged from the buffer pre-image.
+func TestRunProbeParamAlreadyWantIsInconclusive(t *testing.T) {
+	s, _ := probeSession(t)
+	cat := defaultCatalog(t)
+	o := probeOpts{block: "Drive", knob: "drive", paramID: -1, channel: 0, norm: f64(0.62)}
+	base := &probeBaseline{} // one session: only the first probe confirms buffer == slot
+	if res, err := runProbeParam(s, cat, o, base); err != nil || res.Verdict.Status != probe.StatusPass {
+		t.Fatalf("first probe = %v / %s, want PASS", err, dumpJSON(res.Verdict))
+	}
+	res, err := runProbeParam(s, cat, o, base)
+	if err != nil {
+		t.Fatalf("second probe: %v", err)
+	}
+	if res.Verdict.Status != probe.StatusInconclusive {
+		t.Fatalf("verdict = %s (%s), want INCONCLUSIVE", res.Verdict.Status, res.Verdict.Detail)
 	}
 }
 
@@ -241,7 +359,7 @@ func TestRunProbeParamGolden(t *testing.T) {
 func TestRunProbeParamWrongWord(t *testing.T) {
 	s, link := probeSession(t)
 	link.SetParamWriteOffset(1)
-	res, err := runProbeParam(s, defaultCatalog(t), probeOpts{block: "Drive", knob: "drive", paramID: -1, channel: 0, norm: f64(0.62)}, probeRetry{})
+	res, err := runProbeParam(s, defaultCatalog(t), probeOpts{block: "Drive", knob: "drive", paramID: -1, channel: 0, norm: f64(0.62)}, nil)
 	if err != nil {
 		t.Fatalf("runProbeParam: %v", err)
 	}
@@ -265,7 +383,7 @@ func TestRunProbeParamBlockNotFound(t *testing.T) {
 	if n := len(body.FindBlocks(dec.Body, blk.Cols)); n != 0 {
 		t.Skipf("GEQ blocks in the fixture: %d", n)
 	}
-	_, err := runProbeParam(s, cat, probeOpts{block: "GEQ", paramID: 0, channel: 0, norm: f64(0.5)}, probeRetry{})
+	_, err := runProbeParam(s, cat, probeOpts{block: "GEQ", paramID: 0, channel: 0, norm: f64(0.5)}, nil)
 	if err == nil || !strings.Contains(err.Error(), "BLOCK_NOT_FOUND") {
 		t.Fatalf("err = %v, want BLOCK_NOT_FOUND", err)
 	}
@@ -420,98 +538,7 @@ func TestBuildFingerprintOnlyTouchesBlockWords(t *testing.T) {
 	}
 }
 
-// ---- probe-plan defect fixes (task-15) -------------------------------------
-
-// A retry of a probe whose first attempt already stored the value must confirm
-// the address: the pre-image reading want is the readback of a landed write,
-// not a no-op. The hardware run reported INCONCLUSIVE here (Amp.bass, word 8
-// went 26023 -> 29884 on attempt 1 and attempt 2 saw "already = want").
-func TestRunProbeParamRetryAfterStoreConfirmsAddress(t *testing.T) {
-	s, link := probeSession(t)
-	cat := defaultCatalog(t)
-	o := probeOpts{block: "Drive", knob: "drive", paramID: -1, channel: 0, norm: f64(0.62)}
-
-	first, err := runProbeParam(s, cat, o, probeRetry{})
-	if err != nil {
-		t.Fatalf("first attempt: %v", err)
-	}
-	if first.Verdict.Status != probe.StatusPass {
-		t.Fatalf("first attempt = %s, want PASS", first.Verdict.Status)
-	}
-	if !first.changed || !first.stored {
-		t.Fatalf("first attempt changed=%v stored=%v, want both true", first.changed, first.stored)
-	}
-	writes := link.ParamWrites()
-
-	second, err := runProbeParam(s, cat, o, probeRetry{PriorStored: true})
-	if err != nil {
-		t.Fatalf("retry: %v", err)
-	}
-	if second.Verdict.Status != probe.StatusPass {
-		t.Fatalf("retry verdict = %s (%s), want PASS: a stored write already proved the address",
-			second.Verdict.Status, second.Verdict.Detail)
-	}
-	if !strings.Contains(second.Verdict.Detail, "previous attempt") {
-		t.Errorf("detail %q must say the previous attempt stored the value", second.Verdict.Detail)
-	}
-	if got := link.ParamWrites(); got != writes {
-		t.Errorf("retry wrote again (%d param writes, was %d): the readback alone confirms", got, writes)
-	}
-
-	// A fresh attempt on the same state (the slot now already holds want) changes
-	// nothing: it must say so, because only a real change may confirm a retry.
-	third, err := runProbeParam(s, cat, o, probeRetry{})
-	if err != nil {
-		t.Fatalf("third attempt: %v", err)
-	}
-	if third.changed {
-		t.Error("a probe over a slot that already holds want reported changed=true: a no-op would confirm the retry")
-	}
-	if third.Verdict.Status != probe.StatusInconclusive {
-		t.Fatalf("third verdict = %s (%s), want INCONCLUSIVE: nothing changed, so the address is unproven",
-			third.Verdict.Status, third.Verdict.Detail)
-	}
-}
-
-// The plan must wait out the device's post-STORE silence before the next
-// probe's switch: on hardware the following confirmSwitch got no frames and the
-// plan aborted with SWITCH_UNCONFIRMED/DEVICE_NO_DUMP (probes 6-7).
-//
-// The emulator cannot reproduce the silence itself (its truncated-dump knob only
-// covers unseeded slots), so this asserts the seam: the harness runs the
-// store-commit wait between probes.
-func TestProbePlanWaitsOutStoreSilenceBeforeNextSwitch(t *testing.T) {
-	s, link := probeSession(t)
-	link.SetStoreDelay(250 * time.Millisecond) // the unit commits late, then stays quiet
-
-	var waited int
-	orig := probeStoreSettled
-	probeStoreSettled = func(sess *device.Session, want []byte) {
-		waited++
-		if len(want) == 0 {
-			t.Error("store settle wait got an empty expectation")
-		}
-		orig(sess, want)
-	}
-	defer func() { probeStoreSettled = orig }()
-
-	plan := []probePlanItem{
-		{Block: "Drive", Knob: "drive", Channel: 0, Norm: f64(0.62)},
-		{Block: "Delay", Knob: "time", Channel: 1, Norm: f64(0.25)},
-	}
-	res := runProbePlan(s, defaultCatalog(t), plan)
-	if len(res.Results) != 2 {
-		t.Fatalf("results = %d, want 2: %s", len(res.Results), dumpJSON(res))
-	}
-	for _, r := range res.Results {
-		if r.Verdict == nil || r.Verdict.Status != probe.StatusPass {
-			t.Fatalf("result = %s, want PASS", dumpJSON(r))
-		}
-	}
-	if waited == 0 {
-		t.Fatal("no store settle wait between probes: the next switch starts inside the post-STORE silence window")
-	}
-}
+// ---- probe-plan defect fixes (task-15, store-retry parts superseded by A5) --
 
 // The abort rule counts transport failures IN A ROW, one per probe (after its
 // retry), not one per attempt across the whole plan: two failing probes used to
@@ -533,7 +560,7 @@ func TestProbePlanTransportFailureRunRules(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			orig := probeRunner
-			probeRunner = func(_ *device.Session, _ *catalog.Catalog, o probeOpts, _ probeRetry) (probeResult, error) {
+			probeRunner = func(_ *device.Session, _ *catalog.Catalog, o probeOpts, _ *probeBaseline) (probeResult, error) {
 				res := probeResult{Block: o.block, Knob: o.knob, Want: 1}
 				if tc.failing[o.block] {
 					return res, transientErrorf("DEVICE_INCOMPLETE_DUMP", errors.New("short dump"))
@@ -557,71 +584,6 @@ func TestProbePlanTransportFailureRunRules(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// The plan must carry "an earlier attempt changed and stored the value" into the
-// retry: attempt 1 lands a real change, STOREs, then the post-image read fails
-// transiently; attempt 2 must be told so and confirm via the readback.
-func TestProbePlanRetryConfirmsWhenFirstAttemptChangedAndStored(t *testing.T) {
-	origRunner, origSettle := probeRunner, probeStoreSettled
-	var retries []probeRetry
-	probeRunner = func(_ *device.Session, _ *catalog.Catalog, o probeOpts, retry probeRetry) (probeResult, error) {
-		retries = append(retries, retry)
-		res := probeResult{Block: o.block, Knob: o.knob, ParamID: 1, Channel: o.channel, Want: 13107}
-		if len(retries) == 1 {
-			// The write landed and STOREd (the word moved 26023 -> 13107), then the
-			// post-image dump came back short.
-			res.stored, res.storedRaw, res.changed = true, []byte("stored"), true
-			return res, transientErrorf("DEVICE_INCOMPLETE_DUMP", errors.New("post-image dump came back short"))
-		}
-		res.Verdict = probe.Verdict{Status: probe.StatusPass, Want: 13107}
-		return res, nil
-	}
-	probeStoreSettled = func(*device.Session, []byte) {}
-	defer func() { probeRunner, probeStoreSettled = origRunner, origSettle }()
-
-	res := runProbePlan(nil, nil, []probePlanItem{{Block: "Drive", Knob: "drive", Channel: 0, Norm: f64(0.62)}})
-	if len(retries) != 2 {
-		t.Fatalf("attempts = %d, want 2", len(retries))
-	}
-	if retries[1].PriorStored != true {
-		t.Fatal("the retry was not told that attempt 1 changed and stored the value: it would re-prove nothing")
-	}
-	if len(res.Results) != 1 || res.Results[0].Verdict == nil || res.Results[0].Verdict.Status != probe.StatusPass {
-		t.Fatalf("result = %s, want PASS", dumpJSON(res))
-	}
-}
-
-// ...but a first attempt that changed NOTHING (the slot already held want) is no
-// evidence: it must not confirm the retry, which then writes and reports what it
-// actually saw (INCONCLUSIVE here) instead of a false PASS.
-func TestProbePlanRetryAfterNoOpAttemptDoesNotConfirm(t *testing.T) {
-	origRunner, origSettle := probeRunner, probeStoreSettled
-	var retries []probeRetry
-	probeRunner = func(_ *device.Session, _ *catalog.Catalog, o probeOpts, retry probeRetry) (probeResult, error) {
-		retries = append(retries, retry)
-		res := probeResult{Block: o.block, Knob: o.knob, ParamID: 1, Channel: o.channel, Want: 13107, changed: false}
-		if len(retries) == 1 {
-			// The slot already read want: the write stored a value it already had.
-			res.stored, res.storedRaw = true, []byte("stored")
-			return res, transientErrorf("DEVICE_INCOMPLETE_DUMP", errors.New("post-image dump came back short"))
-		}
-		res.Verdict = probe.Verdict{Status: probe.StatusInconclusive, Want: 13107}
-		return res, nil
-	}
-	probeStoreSettled = func(*device.Session, []byte) {}
-	defer func() { probeRunner, probeStoreSettled = origRunner, origSettle }()
-
-	res := runProbePlan(nil, nil, []probePlanItem{{Block: "Drive", Knob: "drive", Channel: 0, Norm: f64(0.62)}})
-	if len(retries) != 2 {
-		t.Fatalf("attempts = %d, want 2", len(retries))
-	}
-	if retries[1].PriorStored {
-		t.Fatal("a no-op attempt confirmed the retry: the address was never shown to change")
-	}
-	if got := res.Results[0].Verdict; got == nil || got.Status != probe.StatusInconclusive {
-		t.Fatalf("verdict = %s, want INCONCLUSIVE", dumpJSON(res))
 	}
 }
 

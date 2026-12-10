@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	backuppkg "github.com/nikolai/fm3-edit-mcp/internal/backup"
 	bodypkg "github.com/nikolai/fm3-edit-mcp/internal/body"
 	"github.com/nikolai/fm3-edit-mcp/internal/catalog"
 	"github.com/nikolai/fm3-edit-mcp/internal/device"
@@ -27,7 +26,7 @@ import (
 // purpose: a scratch slot, never a musical preset, and no flag can move it.
 const probeSlot = 511
 
-// probeOpacity is the full-scale mapping the device uses for 0..1 knobs.
+// probeFullScale is the full-scale mapping the device uses for 0..1 knobs.
 const probeFullScale = catalog.FullScale
 
 // probeOpts is one address probe request.
@@ -49,22 +48,13 @@ type probeResult struct {
 	Channel   int              `json:"channel"`
 	Want      uint16           `json:"want"`
 	TimingsMS map[string]int64 `json:"timings_ms"`
-
-	// stored reports that this attempt sent a STORE and saw the slot match the
-	// edit buffer; storedRaw is the raw patch it matched. The next attempt or
-	// the next probe waits on it before issuing a switch.
-	stored    bool
-	storedRaw []byte
-	// changed reports that the addressed word differed from want before the write:
-	// only such an attempt proves the address, so only it may confirm a retry.
-	changed bool
 }
 
-// probeRetry carries what an earlier attempt of the same probe established: a
-// STORE that landed. The unit stops answering for 1.4-2.5 s while it writes
-// flash, so a retry may find the value already in place; that readback is the
-// address being confirmed, not a write that did nothing.
-type probeRetry struct{ PriorStored bool }
+// probeBaseline records that this session already confirmed the edit buffer
+// holds slot 511. A probe never STOREs, so after the first write the buffer
+// legitimately differs from the slot; only the FIRST probe of a session may
+// demand that equality. A nil baseline always confirms (single-probe mode).
+type probeBaseline struct{ confirmed bool }
 
 // transientProbeError marks the failures the plan may retry: transport-level
 // errors where the device, not the address, went wrong. A FAIL verdict is data
@@ -81,11 +71,6 @@ func transientErrorf(code string, err error) error {
 func isTransient(err error) bool {
 	var te *transientProbeError
 	return errors.As(err, &te)
-}
-
-// wordAt reads the little-endian u16 of a decoded body at an in-range offset.
-func wordAt(d []byte, off int) uint16 {
-	return uint16(d[off]) | uint16(d[off+1])<<8
 }
 
 // parseProbeArgs parses the single-probe flags. "--reclaim" and "--wait N" are
@@ -215,15 +200,59 @@ func probeWant(o probeOpts) (want, tol uint16) {
 	return uint16(math.Floor(*o.norm*float64(probeFullScale) + 0.5)), 1
 }
 
-// runProbeParam is the testable seam of P1: switch to slot 511, capture the
-// pre-image, select the channel, write one parameter, STORE, capture the post
-// image and Judge the two bodies. It never addresses another slot.
+// Reads of the edit buffer around one probe write. The write lands in the
+// buffer at once but the unit answers asynchronously, so the post-image is read
+// until it has changed and then agrees with itself; a write that changes nothing
+// is only declared so after probeSettleReads reads.
+const (
+	probePreReads    = 3
+	probeSettleReads = 4
+)
+
+// readSettledBuffer reads the edit buffer until it differs from preHash and two
+// consecutive reads agree. When it never differs it returns the last read after
+// attempts reads (the "nothing changed" evidence); when every read fails it
+// returns the last error.
+func readSettledBuffer(s *device.Session, preHash string, attempts int) (editBufferProbe, error) {
+	var (
+		prev    string
+		last    editBufferProbe
+		have    bool
+		changed bool
+		lastErr error
+	)
+	for i := 0; i < attempts; i++ {
+		p, err := readEditBufferProbe(s, bufPollTimeout, 1)
+		if err != nil {
+			lastErr = err
+		} else {
+			if p.hash != preHash {
+				changed = true
+			}
+			if changed && have && p.hash == prev {
+				return p, nil
+			}
+			prev, last, have = p.hash, p, true
+		}
+		if i+1 < attempts {
+			time.Sleep(bufProbeGap)
+		}
+	}
+	if have {
+		return last, nil
+	}
+	return editBufferProbe{}, lastErr
+}
+
+// runProbeParam is the testable seam of P1 (AMENDMENT A5, no flash writes):
+// confirm that the edit buffer holds slot 511 (first probe of a session only),
+// capture the buffer pre-image, select the channel, write one parameter, read
+// the buffer back until it settles and Judge the two decoded bodies. The write
+// lands in the edit buffer immediately, so no STORE is ever sent; the bracket
+// restore discards the probe writes. It never addresses another slot.
 //
-// retry carries what an earlier attempt of the same probe proved. When that
-// attempt stored want and this one finds it in the pre-image, the address is
-// confirmed by the readback alone: no second write is issued and the verdict is
-// PASS (a retry must not turn a landed write into INCONCLUSIVE).
-func runProbeParam(s *device.Session, cat *catalog.Catalog, o probeOpts, retry probeRetry) (probeResult, error) {
+// base carries the session's confirmed-baseline flag (nil = always confirm).
+func runProbeParam(s *device.Session, cat *catalog.Catalog, o probeOpts, base *probeBaseline) (probeResult, error) {
 	res := probeResult{Block: o.block, Knob: o.knob, ParamID: o.paramID, Channel: o.channel,
 		TimingsMS: map[string]int64{}}
 	total := time.Now()
@@ -243,53 +272,34 @@ func runProbeParam(s *device.Session, cat *catalog.Catalog, o probeOpts, retry p
 	res.Want = want
 
 	blk, _ := cat.Block(o.block)
-	confirmed, _, cerr := confirmSwitch(s, probeSlot, switchConfirmCeiling)
-	phase("confirm")
-	if !confirmed {
-		if cerr == nil {
-			cerr = errors.New("edit buffer did not take the body of the slot")
+	if base == nil || !base.confirmed {
+		confirmed, _, cerr := confirmSwitch(s, probeSlot, switchConfirmCeiling)
+		phase("confirm")
+		if !confirmed {
+			if cerr == nil {
+				cerr = errors.New("edit buffer did not take the body of the slot")
+			}
+			return res, transientErrorf("SWITCH_UNCONFIRMED", cerr)
 		}
-		return res, transientErrorf("SWITCH_UNCONFIRMED", cerr)
+		if base != nil {
+			base.confirmed = true
+		}
 	}
 
-	pre, err := readSlotDump(s, probeSlot)
-	phase("pre_dump")
+	pre, _, err := waitBufStable(s, probePreReads, bufPollTimeout)
+	phase("pre_buffer")
 	if err != nil {
 		return res, transientErrorf("DEVICE_INCOMPLETE_DUMP", err)
 	}
-	preDec, err := patchpkg.DecodeRawPatch(dumpChunkPayloads(pre))
-	if err != nil {
-		return res, fmt.Errorf("decode pre-image of slot %d: %w", probeSlot, err)
-	}
-	blocks := bodypkg.FindBlocks(preDec.Body, blk.Cols)
+	blocks := bodypkg.FindBlocks(pre.body, blk.Cols)
 	switch len(blocks) {
 	case 0:
-		return res, fmt.Errorf("BLOCK_NOT_FOUND: no %s block (cols %v) in the pre-image of slot %d", o.block, blk.Cols, probeSlot)
+		return res, fmt.Errorf("BLOCK_NOT_FOUND: no %s block (cols %v) in the edit buffer (slot %d)", o.block, blk.Cols, probeSlot)
 	case 1:
 	default:
-		return res, fmt.Errorf("AMBIGUOUS_BLOCK: %d %s blocks (cols %v) in the pre-image of slot %d; addressing one is undefined", len(blocks), o.block, blk.Cols, probeSlot)
+		return res, fmt.Errorf("AMBIGUOUS_BLOCK: %d %s blocks (cols %v) in the edit buffer (slot %d); addressing one is undefined", len(blocks), o.block, blk.Cols, probeSlot)
 	}
 	chain := blocks[0]
-
-	// Read the addressed word of the pre-image once: it decides both whether this
-	// attempt can change anything (a probe over a value the slot already holds
-	// proves nothing) and whether a previous attempt's STORE confirmed the address.
-	preWord, preRead := uint16(0), false
-	if target, terr := bodypkg.ParamOffset(chain, o.channel, p.ParamID); terr == nil && target >= 0 && target+1 < len(preDec.Body) {
-		preWord, preRead = wordAt(preDec.Body, target), true
-	}
-	res.changed = preRead && preWord != want
-
-	// A retry whose pre-image reads want after an earlier attempt that actually
-	// CHANGED the value and stored it needs no second write: the readback is the
-	// confirmation. A previous no-op attempt (pre-image already held want) is not
-	// evidence, so the retry writes normally and the verdict stays as it comes.
-	if retry.PriorStored && preRead && preWord == want {
-		res.Verdict = probe.Verdict{Status: probe.StatusPass, Want: want,
-			Detail: fmt.Sprintf("channel %d param %d reads %d before the retry; the previous attempt changed and stored it, so the address is confirmed", o.channel, p.ParamID, want)}
-		res.TimingsMS["total"] = time.Since(total).Milliseconds()
-		return res, nil
-	}
 
 	// fn=0x0B selects the channel: without it the write lands in whatever
 	// channel was active, which looks exactly like "the write did nothing".
@@ -309,36 +319,12 @@ func runProbeParam(s *device.Session, cat *catalog.Catalog, o probeOpts, retry p
 	}
 	phase("write")
 
-	buf, err := readEditBufferProbe(s, bufProbeTimeout, bufPollAttempts)
-	phase("buffer")
+	post, err := readSettledBuffer(s, pre.hash, probeSettleReads)
+	phase("post_buffer")
 	if err != nil {
 		return res, transientErrorf("DEVICE_INCOMPLETE_DUMP", err)
 	}
-	if err := s.SendRaw(device.BuildStorePreset(probeSlot)); err != nil {
-		return res, transientErrorf("DEVICE_SEND_FAILED", err)
-	}
-	matched, merr := backuppkg.WaitStoredMatch(s, probeSlot, buf.raw, storePollTimeout)
-	phase("store")
-	if !matched {
-		if merr == nil {
-			merr = errors.New("slot did not match the edit buffer")
-		}
-		return res, transientErrorf("STORE_NOT_COMMITTED", merr)
-	}
-	// Record the landed STORE: storedRaw lets the caller wait out the post-STORE
-	// silence before the next switch.
-	res.stored, res.storedRaw = true, buf.raw
-
-	post, err := readSlotDump(s, probeSlot)
-	phase("post_dump")
-	if err != nil {
-		return res, transientErrorf("DEVICE_INCOMPLETE_DUMP", err)
-	}
-	postDec, err := patchpkg.DecodeRawPatch(dumpChunkPayloads(post))
-	if err != nil {
-		return res, fmt.Errorf("decode post-image of slot %d: %w", probeSlot, err)
-	}
-	res.Verdict = probe.Judge(preDec.Body, postDec.Body, chain, o.channel, p.ParamID, res.Want, tol)
+	res.Verdict = probe.Judge(pre.body, post.body, chain, o.channel, p.ParamID, res.Want, tol)
 	res.TimingsMS["total"] = time.Since(total).Milliseconds()
 	return res, nil
 }
@@ -424,7 +410,7 @@ type probePlanResult struct {
 	Aborted       bool             `json:"aborted"`
 }
 
-// addressFailStatuses are the verdicts that count toward stopping a block:
+// addressFailStatus is true for the verdicts that count toward stopping a block:
 // the write landed somewhere else, so another attempt on the same block cannot
 // help. FAIL_VALUE/FAIL_EXTRA_WORDS are recorded but do not count.
 func addressFailStatus(status string) bool {
@@ -434,20 +420,6 @@ func addressFailStatus(status string) bool {
 // probeRunner executes one plan attempt. It is a var so the plan's stop rules
 // can be tested against scripted failures without a device.
 var probeRunner = runProbeParam
-
-// probeStoreSettled waits out the unit's post-STORE silence: for 1.4-2.5 s after
-// a STORE the device writes flash and answers how it likes, so the next switch
-// must not start inside that window (on hardware it read back no frames and the
-// plan aborted with SWITCH_UNCONFIRMED). A var so tests can prove the plan calls
-// it between probes.
-var probeStoreSettled = func(s *device.Session, want []byte) {
-	if len(want) == 0 {
-		return
-	}
-	// WaitStoredMatch returns as soon as one complete readback of the slot
-	// matches: that read is the proof the unit answers again.
-	_, _ = backuppkg.WaitStoredMatch(s, probeSlot, want, storePollTimeout)
-}
 
 // runProbePlan executes the plan under the plan.md §7 stop rules: at most two
 // attempts per probe and only on transport errors; two address FAILs stop that
@@ -460,9 +432,9 @@ func runProbePlan(s *device.Session, cat *catalog.Catalog, items []probePlanItem
 	stopped := map[string]bool{}
 	addressFails := map[string]int{}
 	transportRun := 0
-	// pendingSettle is the raw patch of the last landed STORE: the next switch
-	// waits on it before it starts.
-	var pendingSettle []byte
+	// One baseline for the whole plan: the buffer is confirmed against slot 511
+	// once; later probes continue on the buffer the earlier ones wrote.
+	base := &probeBaseline{}
 
 	for _, it := range items {
 		if stopped[it.Block] {
@@ -473,22 +445,9 @@ func runProbePlan(s *device.Session, cat *catalog.Catalog, items []probePlanItem
 			entry.ParamID = *it.ParamID
 		}
 		var lastErr error
-		var retry probeRetry
 		for attempt := 1; attempt <= 2; attempt++ {
-			if pendingSettle != nil {
-				probeStoreSettled(s, pendingSettle)
-				pendingSettle = nil
-			}
 			entry.Attempts = attempt
-			r, err := probeRunner(s, cat, it.opts(), retry)
-			if r.stored {
-				pendingSettle = r.storedRaw
-				// Only an attempt that actually changed the value proves the
-				// address; a no-op STORE must not confirm the retry.
-				if r.changed {
-					retry.PriorStored = true
-				}
-			}
+			r, err := probeRunner(s, cat, it.opts(), base)
 			if err == nil {
 				entry.Verdict = &r.Verdict
 				entry.Knob, entry.ParamID = r.Knob, r.ParamID
@@ -734,7 +693,7 @@ func cmdProbeParam(args []string) {
 		}
 		s := connect(log)
 		defer s.Close()
-		res, err := runProbeParam(s, cat, o, probeRetry{})
+		res, err := runProbeParam(s, cat, o, nil)
 		if err != nil {
 			fail(err)
 		}

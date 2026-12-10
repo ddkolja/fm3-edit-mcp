@@ -1875,7 +1875,7 @@ func usage() {
   bench pacing              замер пейсинга загрузки буфера (5 кандидатов × 3 прогона)
   trysubs EID PARAM VALUE   перебор sub-action (диагностика)
   probeparam --block B (--knob K | --param-id N) --channel C (--norm F | --ordinal N) [--reclaim]
-                            адресная проба на слоте 511: PASS или FAIL (exit 1)
+                            адресная проба на слоте 511 без STORE: запись в буфер, вердикт по буферу (PASS или FAIL, exit 1)
   probeparam --plan FILE.json [--reclaim]
                             серия проб с правилами остановки (один коннект)
   buildmop ...              сборка пресета (исследовательское)`)

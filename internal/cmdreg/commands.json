@@ -260,7 +260,7 @@
       "device": true,
       "writes": true,
       "status": "research",
-      "summary": "Address probe on scratch slot 511: switch, write one parameter, STORE, read back and judge; exit 1 unless PASS."
+      "summary": "Address probe on scratch slot 511, no flash writes: confirm the edit buffer holds the slot, write one parameter into the edit buffer, read the buffer back and judge; exit 1 unless PASS."
     },
     {
       "surface": "mcp",
