@@ -256,7 +256,7 @@
     {
       "surface": "cli",
       "name": "probeparam",
-      "args": "--block B (--knob K | --param-id N) --channel C (--norm F | --ordinal N) [--reclaim] | --plan FILE.json",
+      "args": "--block B (--knob K | --param-id N) --channel C (--norm F | --ordinal N) [--reclaim] | --plan FILE.json [--start N]",
       "device": true,
       "writes": true,
       "status": "research",

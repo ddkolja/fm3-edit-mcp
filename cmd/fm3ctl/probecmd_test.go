@@ -6,7 +6,9 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/nikolai/fm3-edit-mcp/internal/body"
 	"github.com/nikolai/fm3-edit-mcp/internal/catalog"
@@ -15,6 +17,7 @@ import (
 	patchpkg "github.com/nikolai/fm3-edit-mcp/internal/patch"
 	"github.com/nikolai/fm3-edit-mcp/internal/preset"
 	"github.com/nikolai/fm3-edit-mcp/internal/probe"
+	"github.com/nikolai/fm3-edit-mcp/internal/sysex"
 )
 
 func f64(v float64) *float64 { return &v }
@@ -167,8 +170,53 @@ func TestParseProbePlanRejectsBadItems(t *testing.T) {
 // fixture, so confirmSwitch succeeds (the emulator ignores the switch op).
 func probeSession(t *testing.T) (*device.Session, *emulator.Link) {
 	t.Helper()
+	s, link, _ := countedProbeSession(t)
+	return s, link
+}
+
+// bufReadCounter wraps the emulator link and counts the host's edit-buffer
+// dump requests (fn=0x03 addressed to 0x3FFF): the traffic that wedges the unit.
+type bufReadCounter struct {
+	*emulator.Link
+	mu sync.Mutex
+	n  int
+}
+
+func (c *bufReadCounter) Write(p []byte) (int, error) {
+	if frames, _ := sysex.SplitStream(p); len(frames) > 0 {
+		for _, raw := range frames {
+			f, err := sysex.Parse(raw)
+			if err != nil || f.Fn != 0x03 || len(f.Payload) < 2 {
+				continue
+			}
+			if int(sysex.Decode14(f.Payload[1], f.Payload[0])) == patchpkg.EditBufferSlot {
+				c.mu.Lock()
+				c.n++
+				c.mu.Unlock()
+			}
+		}
+	}
+	return c.Link.Write(p)
+}
+
+func (c *bufReadCounter) reads() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
+}
+
+// countedProbeSession is probeSession plus the edit-buffer read counter. The
+// settle between write and post-read is zeroed so the suite stays fast; the
+// settle itself is proven by TestProbeParamSettlesBeforePostRead.
+func countedProbeSession(t *testing.T) (*device.Session, *emulator.Link, *bufReadCounter) {
+	t.Helper()
+	origSettle := probeSettle
+	probeSettle = 0
+	t.Cleanup(func() { probeSettle = origSettle })
+
 	link := emulator.NewLink()
-	s := device.NewSession(link, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	counter := &bufReadCounter{Link: link}
+	s := device.NewSession(counter, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	t.Cleanup(func() { _ = s.Close() })
 
 	src := readPresetFile(t, fixturePreset)
@@ -186,7 +234,7 @@ func probeSession(t *testing.T) (*device.Session, *emulator.Link) {
 		chunks = append(chunks, c.Payload)
 	}
 	link.SeedEditBuffer(chunks)
-	return s, link
+	return s, link, counter
 }
 
 // TestRunProbeParamGolden is the P1 contract on the emulator: Drive drive
@@ -260,6 +308,232 @@ func bufferWord(t *testing.T, s *device.Session, cat *catalog.Catalog, block str
 	}
 	return wordAt(buf.body, off)
 }
+
+// ---- A6 traffic diet: one buffer dump per probe, chained pre-images ----------
+
+// samplePlan is six probes over six distinct words, so a fresh session after a
+// power-cycle sees exactly what a continuing one would.
+func samplePlan() []probePlanItem {
+	return []probePlanItem{
+		{Block: "Drive", Knob: "drive", Channel: 0, Norm: f64(0.62)},
+		{Block: "Delay", Knob: "time", Channel: 1, Norm: f64(0.25)},
+		{Block: "Drive", Knob: "tone", Channel: 0, Norm: f64(0.3)},
+		{Block: "Drive", Knob: "level", Channel: 0, Norm: f64(0.4)},
+		{Block: "Drive", Knob: "mix", Channel: 0, Norm: f64(0.55)},
+		{Block: "Drive", Knob: "drive", Channel: 1, Norm: f64(0.7)},
+	}
+}
+
+// AMENDMENT A6: sustained sysex volume wedges the unit, so a probe costs ONE
+// edit-buffer dump (the post-read). The pre-image of every probe but the first
+// is the previous probe's post body, copied in software; the first one comes
+// from the session's single initial dump. Reads in a session = the confirm
+// poll (1 on the emulator) + 1 initial pre-dump + 1 per probe.
+func TestProbePlanOneBufferDumpPerProbe(t *testing.T) {
+	plan := samplePlan()
+	s, link, counter := countedProbeSession(t)
+	res := runProbePlan(s, defaultCatalog(t), plan)
+	if res.Aborted || len(res.Results) != len(plan) {
+		t.Fatalf("plan = %s, want %d results and no abort", dumpJSON(res), len(plan))
+	}
+	for _, r := range res.Results {
+		if r.Verdict == nil || r.Verdict.Status != probe.StatusPass {
+			t.Fatalf("result = %s, want PASS", dumpJSON(r))
+		}
+	}
+	if got, want := counter.reads(), len(plan)+2; got != want {
+		t.Fatalf("edit-buffer dumps = %d, want %d (confirm 1 + initial pre-dump 1 + %d probes x 1)", got, want, len(plan))
+	}
+	if got := link.LastStoreSlot(); got != -1 {
+		t.Fatalf("STORE slot = %d, want -1: probing must not write flash", got)
+	}
+}
+
+// The single-probe entry point is a one-probe session: confirm, one pre-dump,
+// one post-dump.
+func TestRunProbeParamSingleCostsConfirmPlusTwoDumps(t *testing.T) {
+	s, _, counter := countedProbeSession(t)
+	o := probeOpts{block: "Drive", knob: "drive", paramID: -1, channel: 0, norm: f64(0.62)}
+	if _, err := runProbeParam(s, defaultCatalog(t), o, nil); err != nil {
+		t.Fatalf("runProbeParam: %v", err)
+	}
+	if got := counter.reads(); got != 3 {
+		t.Fatalf("edit-buffer dumps = %d, want 3 (confirm + pre + post)", got)
+	}
+}
+
+func TestProbeSettleDefaultIs800ms(t *testing.T) {
+	if probeSettleDefault != 800*time.Millisecond {
+		t.Fatalf("probeSettleDefault = %v, want 800ms", probeSettleDefault)
+	}
+}
+
+// The settle sits between the write and the post-read: the unit needs the quiet
+// time, and polling it for the result instead is what wedged it.
+func TestProbeParamSettlesBeforePostRead(t *testing.T) {
+	s, _, _ := countedProbeSession(t)
+	probeSettle = 150 * time.Millisecond
+	o := probeOpts{block: "Drive", knob: "drive", paramID: -1, channel: 0, norm: f64(0.62)}
+	res, err := runProbeParam(s, defaultCatalog(t), o, nil)
+	if err != nil {
+		t.Fatalf("runProbeParam: %v", err)
+	}
+	if got := res.TimingsMS["settle"]; got < 150 {
+		t.Fatalf("settle phase = %d ms, want >= 150 (timings %v)", got, res.TimingsMS)
+	}
+}
+
+// ---- A6 chunked sessions: --start N -------------------------------------------
+
+// verdictsOf strips timings and attempts: what a chunk must reproduce.
+func verdictsOf(res probePlanResult) []string {
+	out := make([]string, 0, len(res.Results))
+	for _, r := range res.Results {
+		out = append(out, dumpJSON(struct {
+			Index   int
+			Block   string
+			Knob    string
+			ParamID int
+			Channel int
+			Verdict *probe.Verdict
+			Error   string
+		}{r.Index, r.Block, r.Knob, r.ParamID, r.Channel, r.Verdict, r.Error}))
+	}
+	return out
+}
+
+// A power-cycle between chunks reloads the donor from slot 511, which a fresh
+// emulator session models. Three chunks must produce the verdicts of one run,
+// each indexed by its position in the WHOLE plan.
+func TestProbePlanChunkedEqualsSingleRun(t *testing.T) {
+	plan := samplePlan()
+	cat := defaultCatalog(t)
+
+	s, _, _ := countedProbeSession(t)
+	single := runProbePlanFrom(s, cat, plan, 0)
+	if single.Aborted || len(single.Results) != len(plan) {
+		t.Fatalf("single run = %s", dumpJSON(single))
+	}
+	want := verdictsOf(single)
+
+	var got []string
+	for _, c := range []struct{ start, end int }{{0, 2}, {2, 4}, {4, 6}} {
+		cs, _, _ := countedProbeSession(t) // fresh session = power-cycled unit
+		res := runProbePlanFrom(cs, cat, plan[:c.end], c.start)
+		if res.Start != c.start {
+			t.Errorf("chunk start field = %d, want %d", res.Start, c.start)
+		}
+		got = append(got, verdictsOf(res)...)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("chunked verdicts = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("probe %d: chunked %s\n   != single %s", i, got[i], want[i])
+		}
+	}
+}
+
+// Starting mid-plan is a new session: the switch is confirmed and ONE initial
+// pre-dump is taken before the first remaining probe. Nothing before --start
+// is written.
+func TestProbePlanStartResumesWithConfirmAndPreDump(t *testing.T) {
+	plan := samplePlan()
+	s, link, counter := countedProbeSession(t)
+	res := runProbePlanFrom(s, defaultCatalog(t), plan, 4)
+	if res.Aborted || len(res.Results) != 2 {
+		t.Fatalf("plan = %s, want 2 results", dumpJSON(res))
+	}
+	if res.Results[0].Index != 4 || res.Results[1].Index != 5 {
+		t.Fatalf("indexes = %d,%d, want 4,5", res.Results[0].Index, res.Results[1].Index)
+	}
+	if got := link.ParamWrites(); got != 2 {
+		t.Fatalf("param writes = %d, want 2: entries before --start must be skipped", got)
+	}
+	if got, want := counter.reads(), 2+2; got != want {
+		t.Fatalf("edit-buffer dumps = %d, want %d (confirm 1 + initial pre-dump 1 + 2 probes)", got, want)
+	}
+	if got := link.LastStoreSlot(); got != -1 {
+		t.Fatalf("STORE slot = %d, want -1", got)
+	}
+}
+
+func TestSplitProbeFlags(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		wantPlan string
+		wantRest []string
+		wantErr  bool
+	}{
+		{name: "plan only", args: []string{"--plan", "p.json"}, wantPlan: "p.json"},
+		{name: "plan start reclaim", args: []string{"--plan", "p.json", "--start", "5", "--reclaim"}, wantPlan: "p.json", wantRest: []string{"--reclaim"}},
+		{name: "start before plan", args: []string{"--start", "0", "--plan", "p.json"}, wantPlan: "p.json"},
+		{name: "plan without file", args: []string{"--plan"}, wantErr: true},
+		{name: "start without value", args: []string{"--plan", "p.json", "--start"}, wantErr: true},
+		{name: "start not a number", args: []string{"--plan", "p.json", "--start", "x"}, wantErr: true},
+		{name: "start negative", args: []string{"--plan", "p.json", "--start", "-1"}, wantErr: true},
+		{name: "start without plan", args: []string{"--start", "3", "--block", "Drive"}, wantErr: true},
+		{name: "single mode untouched", args: []string{"--block", "Drive", "--knob", "drive"}, wantRest: []string{"--block", "Drive", "--knob", "drive"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := splitProbeFlags(tc.args)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("splitProbeFlags(%v) = %+v, want an error", tc.args, f)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("splitProbeFlags(%v): %v", tc.args, err)
+			}
+			if f.plan != tc.wantPlan || strings.Join(f.rest, " ") != strings.Join(tc.wantRest, " ") {
+				t.Fatalf("splitProbeFlags(%v) = %+v, want plan %q rest %v", tc.args, f, tc.wantPlan, tc.wantRest)
+			}
+		})
+	}
+	f, _ := splitProbeFlags([]string{"--plan", "p.json", "--start", "7"})
+	if f.start != 7 {
+		t.Errorf("start = %d, want 7", f.start)
+	}
+}
+
+func TestValidateProbeStart(t *testing.T) {
+	for _, tc := range []struct {
+		start, n int
+		ok       bool
+	}{{0, 13, true}, {12, 13, true}, {13, 13, false}, {20, 13, false}, {-1, 13, false}} {
+		err := validateProbeStart(tc.start, tc.n)
+		if (err == nil) != tc.ok {
+			t.Errorf("validateProbeStart(%d, %d) = %v, ok want %v", tc.start, tc.n, err, tc.ok)
+		}
+	}
+}
+
+// A write that was sent but whose post-read failed leaves the buffer state
+// unknown: the chained pre-image must be dropped, so the next probe re-reads
+// instead of judging against a stale body.
+func TestRunProbeParamFailedPostReadDropsChain(t *testing.T) {
+	s, link, _ := countedProbeSession(t)
+	pre, err := readEditBufferProbe(s, bufProbeTimeout, 3)
+	if err != nil {
+		t.Fatalf("read edit buffer: %v", err)
+	}
+	base := &probeBaseline{confirmed: true, prev: pre.body}
+	link.SetMute(true)
+	o := probeOpts{block: "Drive", knob: "drive", paramID: -1, channel: 0, norm: f64(0.62)}
+	_, err = runProbeParam(s, defaultCatalog(t), o, base)
+	if err == nil || !isTransient(err) {
+		t.Fatalf("err = %v, want a transient transport error", err)
+	}
+	if base.prev != nil {
+		t.Fatal("chained pre-image survived a failed post-read; the next probe would judge against a stale body")
+	}
+}
+
+// ---- A5 ---------------------------------------------------------------------
 
 // AMENDMENT A5: a probe never writes flash. The sub 0x52/0x09 write lands in the
 // edit buffer, the verdict is read from the buffer, and no STORE is ever sent.

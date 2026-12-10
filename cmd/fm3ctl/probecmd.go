@@ -50,11 +50,16 @@ type probeResult struct {
 	TimingsMS map[string]int64 `json:"timings_ms"`
 }
 
-// probeBaseline records that this session already confirmed the edit buffer
-// holds slot 511. A probe never STOREs, so after the first write the buffer
-// legitimately differs from the slot; only the FIRST probe of a session may
-// demand that equality. A nil baseline always confirms (single-probe mode).
-type probeBaseline struct{ confirmed bool }
+// probeBaseline is the state one probe session carries from probe to probe.
+// confirmed: this session already verified the edit buffer holds slot 511. A
+// probe never STOREs, so after the first write the buffer legitimately differs
+// from the slot; only the FIRST probe of a session may demand that equality.
+// prev: the decoded edit-buffer body as of the last successful post-read, i.e.
+// the next probe's pre-image (nil = unknown, the next probe re-reads it).
+type probeBaseline struct {
+	confirmed bool
+	prev      []byte
+}
 
 // transientProbeError marks the failures the plan may retry: transport-level
 // errors where the device, not the address, went wrong. A FAIL verdict is data
@@ -200,61 +205,32 @@ func probeWant(o probeOpts) (want, tol uint16) {
 	return uint16(math.Floor(*o.norm*float64(probeFullScale) + 0.5)), 1
 }
 
-// Reads of the edit buffer around one probe write. The write lands in the
-// buffer at once but the unit answers asynchronously, so the post-image is read
-// until it has changed and then agrees with itself; a write that changes nothing
-// is only declared so after probeSettleReads reads.
-const (
-	probePreReads    = 3
-	probeSettleReads = 4
-)
+// probeSettleDefault is the quiet time between a probe's write and its single
+// post-read. probeSettle is a variable only so tests can zero it.
+const probeSettleDefault = 800 * time.Millisecond
 
-// readSettledBuffer reads the edit buffer until it differs from preHash and two
-// consecutive reads agree. When it never differs it returns the last read after
-// attempts reads (the "nothing changed" evidence); when every read fails it
-// returns the last error.
-func readSettledBuffer(s *device.Session, preHash string, attempts int) (editBufferProbe, error) {
-	var (
-		prev    string
-		last    editBufferProbe
-		have    bool
-		changed bool
-		lastErr error
-	)
-	for i := 0; i < attempts; i++ {
-		p, err := readEditBufferProbe(s, bufPollTimeout, 1)
-		if err != nil {
-			lastErr = err
-		} else {
-			if p.hash != preHash {
-				changed = true
-			}
-			if changed && have && p.hash == prev {
-				return p, nil
-			}
-			prev, last, have = p.hash, p, true
-		}
-		if i+1 < attempts {
-			time.Sleep(bufProbeGap)
-		}
-	}
-	if have {
-		return last, nil
-	}
-	return editBufferProbe{}, lastErr
-}
+var probeSettle = probeSettleDefault
 
-// runProbeParam is the testable seam of P1 (AMENDMENT A5, no flash writes):
-// confirm that the edit buffer holds slot 511 (first probe of a session only),
-// capture the buffer pre-image, select the channel, write one parameter, read
-// the buffer back until it settles and Judge the two decoded bodies. The write
-// lands in the edit buffer immediately, so no STORE is ever sent; the bracket
-// restore discards the probe writes. It never addresses another slot.
+// runProbeParam is the testable seam of one probe (AMENDMENT A5: no flash
+// writes; AMENDMENT A6: minimal sysex traffic). The write lands in the edit
+// buffer immediately, so no STORE is ever sent and the bracket restore discards
+// the probe writes. It never addresses another slot.
 //
-// base carries the session's confirmed-baseline flag (nil = always confirm).
+// Traffic per probe is ONE edit-buffer dump, taken after probeSettle of quiet
+// time following the write - no poll loops, because sustained sysex volume is
+// what wedges the unit. The pre-image is chained in software: the buffer only
+// changes where a probe writes, so probe N's post body is probe N+1's
+// pre-image. Only the first probe of a session (or the first after a failure
+// that left the buffer state unknown) spends a dump on its pre-image, and only
+// the first one confirms that the buffer holds slot 511.
+//
+// base carries that session state; nil is a one-probe session.
 func runProbeParam(s *device.Session, cat *catalog.Catalog, o probeOpts, base *probeBaseline) (probeResult, error) {
 	res := probeResult{Block: o.block, Knob: o.knob, ParamID: o.paramID, Channel: o.channel,
 		TimingsMS: map[string]int64{}}
+	if base == nil {
+		base = &probeBaseline{}
+	}
 	total := time.Now()
 	mark := total
 	phase := func(key string) {
@@ -272,7 +248,7 @@ func runProbeParam(s *device.Session, cat *catalog.Catalog, o probeOpts, base *p
 	res.Want = want
 
 	blk, _ := cat.Block(o.block)
-	if base == nil || !base.confirmed {
+	if !base.confirmed {
 		confirmed, _, cerr := confirmSwitch(s, probeSlot, switchConfirmCeiling)
 		phase("confirm")
 		if !confirmed {
@@ -281,17 +257,19 @@ func runProbeParam(s *device.Session, cat *catalog.Catalog, o probeOpts, base *p
 			}
 			return res, transientErrorf("SWITCH_UNCONFIRMED", cerr)
 		}
-		if base != nil {
-			base.confirmed = true
-		}
+		base.confirmed = true
 	}
 
-	pre, _, err := waitBufStable(s, probePreReads, bufPollTimeout)
-	phase("pre_buffer")
-	if err != nil {
-		return res, transientErrorf("DEVICE_INCOMPLETE_DUMP", err)
+	if base.prev == nil {
+		pre, err := readEditBufferProbe(s, bufPollTimeout, 1)
+		phase("pre_buffer")
+		if err != nil {
+			return res, transientErrorf("DEVICE_INCOMPLETE_DUMP", err)
+		}
+		base.prev = pre.body
 	}
-	blocks := bodypkg.FindBlocks(pre.body, blk.Cols)
+	pre := base.prev
+	blocks := bodypkg.FindBlocks(pre, blk.Cols)
 	switch len(blocks) {
 	case 0:
 		return res, fmt.Errorf("BLOCK_NOT_FOUND: no %s block (cols %v) in the edit buffer (slot %d)", o.block, blk.Cols, probeSlot)
@@ -314,17 +292,24 @@ func runProbeParam(s *device.Session, cat *catalog.Catalog, o probeOpts, base *p
 	} else {
 		frame = device.BuildSetParamContinuous(eid, uint16(p.ParamID), float32(*o.norm))
 	}
+	// From here on the buffer may differ from the chained pre-image whatever
+	// happens next, so the chain is only restored by a successful post-read.
+	base.prev = nil
 	if err := s.SendRaw(frame); err != nil {
 		return res, transientErrorf("DEVICE_SEND_FAILED", err)
 	}
 	phase("write")
 
-	post, err := readSettledBuffer(s, pre.hash, probeSettleReads)
+	time.Sleep(probeSettle)
+	phase("settle")
+
+	post, err := readEditBufferProbe(s, bufPollTimeout, 1)
 	phase("post_buffer")
 	if err != nil {
 		return res, transientErrorf("DEVICE_INCOMPLETE_DUMP", err)
 	}
-	res.Verdict = probe.Judge(pre.body, post.body, chain, o.channel, p.ParamID, res.Want, tol)
+	base.prev = post.body
+	res.Verdict = probe.Judge(pre, post.body, chain, o.channel, p.ParamID, res.Want, tol)
 	res.TimingsMS["total"] = time.Since(total).Milliseconds()
 	return res, nil
 }
@@ -394,6 +379,7 @@ func (it probePlanItem) flagArgs() []string {
 
 // probePlanEntry is one executed plan item in the output.
 type probePlanEntry struct {
+	Index    int            `json:"index"` // position in the whole plan file, stable across --start chunks
 	Block    string         `json:"block"`
 	Knob     string         `json:"knob"`
 	ParamID  int            `json:"param_id"`
@@ -405,6 +391,7 @@ type probePlanEntry struct {
 
 // probePlanResult is the whole plan's outcome.
 type probePlanResult struct {
+	Start         int              `json:"start"` // first plan index this session ran (--start)
 	Results       []probePlanEntry `json:"results"`
 	StoppedBlocks []string         `json:"stopped_blocks"`
 	Aborted       bool             `json:"aborted"`
@@ -428,19 +415,41 @@ var probeRunner = runProbeParam
 // any step that produces an outcome (a verdict, or a non-transport error) resets
 // the run.
 func runProbePlan(s *device.Session, cat *catalog.Catalog, items []probePlanItem) probePlanResult {
-	res := probePlanResult{Results: []probePlanEntry{}, StoppedBlocks: []string{}}
+	return runProbePlanFrom(s, cat, items, 0)
+}
+
+// validateProbeStart rejects a --start that leaves nothing to run.
+func validateProbeStart(start, planLen int) error {
+	if start < 0 || start >= planLen {
+		return fmt.Errorf("PROBE_PLAN_INVALID: --start %d is outside the plan (%d entries, valid 0..%d)", start, planLen, planLen-1)
+	}
+	return nil
+}
+
+// runProbePlanFrom is one probe SESSION over items[start:] (AMENDMENT A6). A
+// session always opens the same way, whatever start is: confirm that the edit
+// buffer holds slot 511, take ONE initial pre-dump, then one dump per probe.
+// That is what makes a chunk resumable after a power-cycle: the unit reloads
+// the clean donor from flash, so no state from earlier chunks is needed. The
+// stop rules count per session. start is assumed validated (validateProbeStart);
+// out of range yields an empty result.
+func runProbePlanFrom(s *device.Session, cat *catalog.Catalog, items []probePlanItem, start int) probePlanResult {
+	res := probePlanResult{Start: start, Results: []probePlanEntry{}, StoppedBlocks: []string{}}
+	if start < 0 || start > len(items) {
+		return res
+	}
 	stopped := map[string]bool{}
 	addressFails := map[string]int{}
 	transportRun := 0
-	// One baseline for the whole plan: the buffer is confirmed against slot 511
-	// once; later probes continue on the buffer the earlier ones wrote.
+	// One baseline for the whole session: the buffer is confirmed against slot
+	// 511 once and the pre-image is chained from probe to probe.
 	base := &probeBaseline{}
 
-	for _, it := range items {
+	for i, it := range items[start:] {
 		if stopped[it.Block] {
 			continue
 		}
-		entry := probePlanEntry{Block: it.Block, Knob: it.Knob, ParamID: -1, Channel: it.Channel}
+		entry := probePlanEntry{Index: start + i, Block: it.Block, Knob: it.Knob, ParamID: -1, Channel: it.Channel}
 		if it.ParamID != nil {
 			entry.ParamID = *it.ParamID
 		}
@@ -662,23 +671,59 @@ func newLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 }
 
+// probeFlags is `probeparam` split into its mode flags and the rest.
+type probeFlags struct {
+	plan  string   // --plan FILE ("" = single-probe mode)
+	start int      // --start N, plan mode only
+	rest  []string // everything else, for the single-probe or global-flag parsers
+}
+
+// splitProbeFlags pulls --plan FILE and --start N out of the argument list.
+// --start is a plan-mode flag: it is an error without --plan.
+func splitProbeFlags(args []string) (probeFlags, error) {
+	f := probeFlags{rest: make([]string, 0, len(args))}
+	startSet := false
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--plan":
+			if i+1 >= len(args) {
+				return f, errors.New("--plan needs a file")
+			}
+			f.plan = args[i+1]
+			i++
+		case "--start":
+			if i+1 >= len(args) {
+				return f, errors.New("--start needs a value")
+			}
+			n, err := strconv.Atoi(args[i+1])
+			if err != nil || n < 0 {
+				return f, fmt.Errorf("--start %q: want a plan index >= 0", args[i+1])
+			}
+			f.start, startSet = n, true
+			i++
+		default:
+			f.rest = append(f.rest, args[i])
+		}
+	}
+	if startSet && f.plan == "" {
+		return f, errors.New("--start only applies with --plan")
+	}
+	if len(f.rest) == 0 {
+		f.rest = nil
+	}
+	return f, nil
+}
+
 // cmdProbeParam dispatches `probeparam` in single or plan mode.
 func cmdProbeParam(args []string) {
 	log := newLogger()
-	planFile := ""
-	rest := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--plan" {
-			if i+1 >= len(args) {
-				fmt.Fprintln(os.Stderr, "error: --plan needs a file")
-				os.Exit(2)
-			}
-			planFile = args[i+1]
-			i++
-			continue
-		}
-		rest = append(rest, args[i])
+	flags, err := splitProbeFlags(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		fmt.Fprintln(os.Stderr, "usage: fm3ctl probeparam --plan FILE.json [--start N] [--reclaim]")
+		os.Exit(2)
 	}
+	planFile, rest := flags.plan, flags.rest
 
 	if planFile == "" {
 		o, err := parseProbeArgs(rest)
@@ -706,7 +751,7 @@ func cmdProbeParam(args []string) {
 
 	if err := onlyGlobalFlags(rest); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
-		fmt.Fprintln(os.Stderr, "usage: fm3ctl probeparam --plan FILE.json [--reclaim]")
+		fmt.Fprintln(os.Stderr, "usage: fm3ctl probeparam --plan FILE.json [--start N] [--reclaim]")
 		os.Exit(2)
 	}
 	data, err := os.ReadFile(planFile)
@@ -717,13 +762,17 @@ func cmdProbeParam(args []string) {
 	if err != nil {
 		fail(err)
 	}
+	if err := validateProbeStart(flags.start, len(items)); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(2)
+	}
 	cat, err := catalog.Default()
 	if err != nil {
 		fail(err)
 	}
 	s := connect(log)
 	defer s.Close()
-	res := runProbePlan(s, cat, items)
+	res := runProbePlanFrom(s, cat, items, flags.start)
 	out(res)
 	if !planAllPass(res) {
 		os.Exit(1)
